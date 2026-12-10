@@ -144,7 +144,7 @@ The methods of every class are listed in the **API Reference**.
 
 
 ## Sphinx documentation
-- Navigate to the root page of the repo. The following can be run from command line:
+- `cd ...` to the root page of the repo. The following are run from command line:
 - Install the docs requirements ONCE: 
     ```
     pip install -r docs/requirements.txt
