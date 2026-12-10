@@ -1,4 +1,5 @@
 """Thin wrapper around the SQLite files written by the ultrasonic acquisition software."""
+from __future__ import annotations
 from typing import Any   
 from pathlib import Path
 import io

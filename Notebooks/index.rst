@@ -11,5 +11,4 @@ Each sub-folder's ``index.rst`` outlines which of its notebooks and documents ar
     GPU tutorial <gpu_tutorial>
     SAM_examples/index
     swept_parameter_examples/index
-    toy_tmm_modeling/index
     gradient/index
