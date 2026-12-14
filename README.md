@@ -144,6 +144,8 @@ The methods of every class are listed in the **API Reference**.
 
 
 ## Sphinx documentation
+  - The `/docs` folder contains the make file for both windows mac/linux os.
+  - Documentation structure is written in reStructuredText inside the `/docs/source` folder
 - Install the docs requirements once: `pip install -r docs/requirements.txt`
 - Build from the repo root: `sphinx-build -M html docs/source/ docs/build/` (or `make html` inside `docs/`), then open `docs/build/html/index.html`. This shouldn't overwrite existing documentation formatting files.
 - To autogenerate documentation html while editing, from inside docs folder run `sphinx-autobuild source build/html`

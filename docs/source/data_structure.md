@@ -20,12 +20,12 @@ HDF5 file  ---------------------> Acoustic<Experiment>Viewer (AcousticViewer): i
 
 | Class | Module | Role |
 |---|---|---|
-| `AcousticSQlite` | `data/sqlite_datasets.py` | One SQLite file: parameters, waveforms, time array |
-| `AcousticDatabase` | `data/acoustic_datasets.py` | Base class: multi-file HDF5 build, preprocessing, analysis, plots |
+| `AcousticSQlite` | `data/sqlite_datasets.py` | One SQLite file: parameters, waveforms, time array. May be modified for alternative input data structures. |
+| `AcousticDatabase` | `data/acoustic_datasets.py` | Base class: multi sqlite file to HDF5 build, preprocessing, analysis, plots |
 | `AcousticScanDatabase` | `data/acoustic_datasets.py` | 2D scans (single or multi scan) |
 | `AcousticsSweepDatabase` | `data/acoustic_datasets.py` | Parameter sweeps (e.g. transducer frequency), shuffled or ordered |
 | `AcousticViewer`, `AcousticScanViewer` | `viz/acoustic_viewers.py` | Interactive HoloViz viewers of an HDF5 file |
-| `PressureDataset` | `data/pressure_datasets.py` | Pressure logger exports (xlsx) cached in HDF5, matched to acoustic times |
+| `PressureDataset` | `data/pressure_datasets.py` | Pressure logger exports (xlsx) cached in HDF5, matched to acoustic times. General schema should be used for other instruments as well, for ease of use with `AcousticDatabase` objects |
 
 ```python
 from ultrasonic_ml.data.acoustic_datasets import AcousticsSweepDatabase
