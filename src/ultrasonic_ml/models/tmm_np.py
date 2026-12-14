@@ -240,7 +240,9 @@ def propagation_matrix(f, layer):
     k = 2 * np.pi * f / layer["sound_speed"]
     d = layer["thickness"]
     a = layer.get("attenuation", 0.0)
-    return np.diag([ np.exp((1j * k - a) * d), np.exp(-(1j * k - a) * d), ])
+    # (ik + a): with psi_i = T psi_f and transmission 1/T00, a positive attenuation must make |P00| > 1
+    # so the transmitted wave decays. The previous (ik - a) amplified it (see tmm.py module docstring).
+    return np.diag([ np.exp((1j * k + a) * d), np.exp(-(1j * k + a) * d), ])
 
 def interface_matrix(layer1, layer2):
     """
@@ -758,13 +760,15 @@ def compare_tmm_waveform_coefficients(input_waveform, transmitted_waveform, refl
     f = np.fft.rfftfreq(len(input_waveform), dt)
     H_t = transmission_response(f, layers)
     H_r = reflection_response(f, layers)
-    transmission_coefficient_sq = np.mean(np.abs(H_t)**2)
+    # R and T are pressure ratios; intensity is p^2 / (2Z), so transmitted power is weighted by Z_in / Z_out
+    z_ratio = impedance(layers[0]) / impedance(layers[-1])
+    transmission_coefficient_sq = z_ratio * np.mean(np.abs(H_t)**2)
     reflection_coefficient_sq = np.mean(np.abs(H_r)**2)
     total_coefficient_sq = transmission_coefficient_sq + reflection_coefficient_sq
 
     # Calculate power ratios from waveforms
     input_power = np.mean(np.abs(input_waveform)**2)
-    transmission_power_ratio = np.mean(np.abs(transmitted_waveform)**2)/input_power
+    transmission_power_ratio = z_ratio * np.mean(np.abs(transmitted_waveform)**2)/input_power
     reflection_power_ratio = np.mean(np.abs(reflected_waveform)**2)/input_power
     total_power_ratio = transmission_power_ratio + reflection_power_ratio
     
@@ -819,8 +823,8 @@ def get_max_fig_dims(margin=0.9, fallback=14):
         dpi = plt.rcParams.get('figure.dpi')  # default to 100 if not set
         root.destroy()
         return (screen_width_px / dpi) * margin, (screen_height_px / dpi) * margin
-    except Exception:
-        return fallback
+    except Exception:  # no display (e.g. remote/headless): return (width, height) so callers can unpack
+        return fallback, 0.6 * fallback
 
 max_figwidth, max_figheight = get_max_fig_dims()
 
