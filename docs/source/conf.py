@@ -88,7 +88,11 @@ suppress_warnings = ['mystnb.unknown_mime_type',
 # -- HTML output -------------------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
 
-html_theme = 'furo'
+html_theme = 'classic'
+html_theme_options = {
+    "sidebarwidth": "20%",
+    "body_max_width": "none",  # Default is "800px"
+    }
 html_title = 'ultrasonic_ml'
 
 
