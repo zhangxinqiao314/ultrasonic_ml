@@ -406,13 +406,15 @@ class AcousticDatabase:
         """Setup the parameters for the dataset from all SQLite files. Merges the per-file parameters, aligns the time axis,
         computes the record offsets and the shape ``(W, R, *inner, T)`` of the dataset, and saves the parameters to the HDF5 file."""
         print('Setting up parameters in HDF5 dataset...')
-        per_file, blocks, rows_per_file = [], [], []
+        per_file, blocks, rows_per_file, selected_rows = [], [], [], []
         swept = {} # ordered set of the parameters with a value per row (row_parameters), e.g. swept values
         for _, db in self._iter_sqlite():
             p = self.get_sqlite_parameters(db)
             per_file.append(p)
             blocks.append(tuple(int(b) for b in self.block_shape(db, p)))
             rows_per_file.append(len(db))
+            rows = self.select_rows(db, p)
+            selected_rows.append(None if rows is None else [int(r) for r in rows])
             swept.update(dict.fromkeys(self.row_parameters(db)))
 
         parameters, varying = self._merge_parameters(per_file)
@@ -441,6 +443,7 @@ class AcousticDatabase:
             'source_files': self.sqlite_paths,  # file_index -> SQLite path
             'block_shapes': blocks,             # (R_i, *inner_i) of each file before cropping
             'rows_per_file': rows_per_file,
+            'selected_rows': selected_rows,     # SQLite rows kept in each file (`select_rows`), None = all rows
             'offsets': offsets,                 # records of file f are R[offsets[f]:offsets[f+1]]
             'varying_parameters': varying,      # parameters that differ between files, written to indexed_parameters with shape (R,)
             'swept_parameters': list(swept),    # parameters that differ between rows (row_parameters), written to indexed_parameters with shape (R, *inner)
@@ -629,7 +632,7 @@ class AcousticDatabase:
         '''
         raise NotImplementedError # specific to the child class
 
-    def block_index(self, row: int, block: tuple[int, ...]) -> tuple[int, ...]:
+    def block_index(self, row: int, block: tuple[int, ...], position: int | None = None) -> tuple[int, ...]:
         '''Hook: position ``(r_local, *inner_idx)`` of a SQLite row inside its file's block.
         Example: scan -> (0, x, z). Sweep -> (s,).
 
@@ -639,8 +642,29 @@ class AcousticDatabase:
             The row of the SQLite acoustics table.
         block : tuple[int, ...]
             The block shape of this file, from `block_shape`.
+        position : int | None, optional
+            Index of the row among the rows kept by `select_rows` (equal to `row` when all rows are kept).
         '''
         raise NotImplementedError # specific to the child class
+
+    def select_rows(self, db: AcousticSQlite, parameters: dict) -> np.ndarray | None:
+        '''Hook: SQLite rows of ONE file to write to the HDF5 file, in the order they are written.
+        Rows that are not returned are never read. None (default) keeps every row.
+        `block_shape` must describe the block filled by the kept rows only.
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+        parameters : dict
+            The parameters of this file, from `get_sqlite_parameters`.
+
+        Returns
+        -------
+        np.ndarray | None
+            Integer row indices, or None for all rows.
+        '''
+        return None
 
     def row_parameters(self, db: AcousticSQlite) -> dict[str, np.ndarray]:
         '''Hook: per-row parameters of ONE SQLite file that are not stored as columns, e.g. swept values.
@@ -676,9 +700,12 @@ class AcousticDatabase:
         inner = middle if squeezed else middle[1:]
 
         lookup = np.full((*middle, 2), -1, dtype=np.int64)
-        for f, (block, n_rows, offset) in enumerate(zip(self.parameters['block_shapes'], self.parameters['rows_per_file'], self.parameters['offsets'])):
-            for row in range(n_rows):
-                r, *inner_idx = self.block_index(row, tuple(block))
+        selected = self.parameters.get('selected_rows') or [None]*len(self.parameters['block_shapes'])
+        for f, (block, n_rows, offset, rows) in enumerate(zip(self.parameters['block_shapes'], self.parameters['rows_per_file'],
+                                                             self.parameters['offsets'], selected)):
+            rows = range(n_rows) if rows is None else rows
+            for position, row in enumerate(rows):
+                r, *inner_idx = self.block_index(row, tuple(block), position)
                 if r >= block[0] or any(i >= n for i, n in zip(inner_idx, inner)): continue # outside the block, or cropped
                 lookup[tuple(inner_idx) if squeezed else (offset + r, *inner_idx)] = (f, row)
         return lookup
@@ -3063,7 +3090,7 @@ class AcousticScanDatabase(AcousticDatabase):
                 math.ceil(parameters["primaryAxisRange"]['value'] / abs(parameters["primaryAxisStep"]['value'])) + 1,
                 math.ceil(parameters["secondaryAxisRange"]['value'] / abs(parameters["secondaryAxisStep"]['value'])) + 1)
     
-    def block_index(self, row: int, block: tuple[int, ...]) -> tuple[int, ...]:
+    def block_index(self, row: int, block: tuple[int, ...], position: int | None = None) -> tuple[int, ...]:
         """Position (0, x, z) of a SQLite row in the scan. Rows are collected with x fastest: row = x + z*X.
         
         Parameters
@@ -3072,6 +3099,8 @@ class AcousticScanDatabase(AcousticDatabase):
             The row of the SQLite acoustics table.
         block : tuple[int, ...]
             The block shape (1, X, Z) of this file.
+        position : int | None, optional
+            Not used: the scan position depends on the SQLite row only.
         """
         return (0, row % block[1], row // block[1])
  
@@ -3497,7 +3526,7 @@ class AcousticsSweepDatabase(AcousticDatabase):
         """
         return (len(db),)
     
-    def block_index(self, row: int, block: tuple[int, ...]) -> tuple[int, ...]:
+    def block_index(self, row: int, block: tuple[int, ...], position: int | None = None) -> tuple[int, ...]:
         """Position (s,) of a SQLite row in the sweep.
         
         Parameters
@@ -3506,6 +3535,8 @@ class AcousticsSweepDatabase(AcousticDatabase):
             The row of the SQLite acoustics table.
         block : tuple[int, ...]
             The block shape (S_i,) of this file.
+        position : int | None, optional
+            Not used (sweeps keep every row).
         """
         return (row,)
     
@@ -4100,6 +4131,172 @@ class AcousticsSweepDatabase(AcousticDatabase):
         self._sweep_legend(fig)
         fig.suptitle(f'{from_dataset} from {from_group}\nt={lags[t]:.2f} us, {self._sweep_point_label(s)}')
         return fig
+
+
+class AcousticRecordDatabase(AcousticDatabase):
+    """Acoustics database of selected SQLite rows, stored as flat records ``(W, N, T)``.
+
+    Every kept row of every SQLite file becomes one record, in file order then row order::
+
+        N = sum over files of the rows kept by `select`
+
+    Use it to pull a subset out of scans, sweeps or repeat pulses without writing the full dataset, e.g. only the rows
+    where transducerFrequency is 2.25 MHz. Spatial scan axes are flattened; X and Z (if present) and the swept values
+    are written to indexed_parameters with shape (N,), next to file_index, row_in_file and time_collected.
+
+    Row values available to the rule (per row, shape (len(db),)):
+
+        - SQLite columns in ROW_COLUMNS and X, Z if the table has them
+        - swept values rebuilt from sweepParams (see `AcousticsSweepDatabase.row_parameters`), in SQLite units (e.g. MHz)
+        - any other key of the SQLite parameters table (one value per file, repeated for every row)
+    """
+    squeeze_single = False
+
+    def __init__(self, select: dict | Any | None = None, rtol: float = 1e-6, atol: float = 1e-9, **kwargs):
+        '''Initialize the AcousticRecordDatabase.
+
+        Parameters
+        ----------
+        select : dict | callable | None, optional
+            Rule for the rows to keep, by default None (all rows).
+                dict     : key -> value (np.isclose), (low, high) tuple (inclusive range) or list of values (any of).
+                           All keys must match. Example: {'transducerFrequency': 2.25}.
+                callable : f(values: dict[str, np.ndarray]) -> bool array of shape (len(db),).
+        rtol, atol : float, optional
+            Tolerances for value matches, by default 1e-6 and 1e-9.
+        **kwargs
+            Passed to `AcousticDatabase.__init__`.
+        '''
+        self.select, self.rtol, self.atol = select, rtol, atol
+        self._selection_cache = {}
+        super().__init__(**kwargs)
+
+    # -------------------------------------------------------------------------
+    # Row selection
+    # -------------------------------------------------------------------------
+
+    def row_values(self, db: AcousticSQlite, keys: list | None = None) -> dict[str, np.ndarray]:
+        '''Per-row values of ONE SQLite file that a selection rule can use.
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+        keys : list | None, optional
+            File-level parameter keys to repeat for every row, by default None (none).
+
+        Returns
+        -------
+        dict[str, np.ndarray]
+            Name -> array of shape (len(db),).
+        '''
+        n = len(db)
+        values = {k: np.asarray(db.fetch_column(k)) for k in self.ROW_COLUMNS}
+        values.update(self.row_parameters(db))
+        for k in keys or []:
+            if k in values or k not in db.parameters: continue
+            v = db.parameters[k]
+            try: v = float(v)
+            except (TypeError, ValueError): pass
+            values[k] = np.full(n, v, dtype=object if isinstance(v, str) else 'f8')
+        return values
+
+    def _match(self, column: np.ndarray, target) -> np.ndarray:
+        '''Rows of `column` that match one rule entry (value, (low, high) range, or list of values).'''
+        if isinstance(target, tuple): return (column >= target[0]) & (column <= target[1])
+        targets = target if isinstance(target, list) else [target]
+        if column.dtype == object: return np.isin(column, targets)
+        return np.any([np.isclose(column, t, rtol=self.rtol, atol=self.atol) for t in targets], axis=0)
+
+    def select_rows(self, db: AcousticSQlite, parameters: dict) -> np.ndarray | None:
+        '''Rows of ONE SQLite file kept by `select`. Cached per file, because `block_shape` needs the count too.
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+        parameters : dict
+            The parameters of this file, from `get_sqlite_parameters`.
+
+        Returns
+        -------
+        np.ndarray | None
+            Kept row indices, None if there is no rule.
+        '''
+        if self.select is None: return None
+        if db.path in self._selection_cache: return self._selection_cache[db.path]
+        if callable(self.select):
+            mask = np.asarray(self.select(self.row_values(db, list(db.parameters))), dtype=bool)
+        else:
+            values = self.row_values(db, list(self.select))
+            missing = [k for k in self.select if k not in values]
+            if missing: raise KeyError(f'{db.path}: no row values for {missing}. Available: {list(values)}')
+            mask = np.ones(len(db), dtype=bool)
+            for k, target in self.select.items(): mask &= self._match(values[k], target)
+        rows = np.flatnonzero(mask)
+        print(f'{Path(db.path).name}: keeping {len(rows)} of {len(db)} rows')
+        self._selection_cache[db.path] = rows
+        return rows
+
+    # -------------------------------------------------------------------------
+    # Hooks: describe ONE SQLite file
+    # -------------------------------------------------------------------------
+
+    def block_shape(self, db: AcousticSQlite, parameters: dict) -> tuple[int, ...]:
+        """Shape of the block of one file, excluding W and T: (number of kept rows,).
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+        parameters : dict
+            The parameters of this file, from `get_sqlite_parameters`.
+        """
+        rows = self.select_rows(db, parameters)
+        return (len(db) if rows is None else len(rows),)
+
+    def block_index(self, row: int, block: tuple[int, ...], position: int | None = None) -> tuple[int, ...]:
+        """Position (n,) of a kept SQLite row inside its file's block.
+
+        Parameters
+        ----------
+        row : int
+            The row of the SQLite acoustics table.
+        block : tuple[int, ...]
+            The block shape (N_i,) of this file.
+        position : int | None, optional
+            Index of the row among the kept rows.
+        """
+        return (row if position is None else position,)
+
+    def row_parameters(self, db: AcousticSQlite) -> dict[str, np.ndarray]:
+        """Per-row values written to indexed_parameters: swept values (if the file has sweepParams) and X, Z (if present).
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+
+        Returns
+        -------
+        dict[str, np.ndarray]
+            Parameter name -> array of shape (len(db),).
+        """
+        out = {}
+        sweep = db.parameters.get('sweepParams')
+        if sweep and ast.literal_eval(str(sweep)): out.update(AcousticsSweepDatabase.row_parameters(self, db))
+        columns = db.get_columns('acoustics')
+        for k in ('X', 'Z'):
+            if k in columns and k not in self.ROW_COLUMNS: out[k] = np.asarray(db.fetch_column(k), dtype='f8')
+        return out
+
+    def setup_parameters(self):
+        '''Run `AcousticDatabase.setup_parameters` and store a description of the selection rule.'''
+        self._selection_cache = {}
+        super().setup_parameters()
+        self.parameters['row_selection'] = repr(self.select) if callable(self.select) else self.select
+        self.save_parameters()
+
 
 
 '''Example output of print_sqlite_schema

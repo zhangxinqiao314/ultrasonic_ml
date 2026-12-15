@@ -30,6 +30,10 @@ Differences from ``tmm_np.py``
   theta(f) = phi_0 + 2 pi f tau_0, is put in front of the stack (T -> Phi T), so
   H_t -> exp(-i theta) H_t and H_r -> exp(-2 i theta) H_r. ``half_space_phase`` /
   ``half_space_delay`` hold (phi_0, tau_0) per direction; ``TMMFitter`` fits them.
+* Defect surrogates (``tmm_elements.py``): interface elements between layers replace
+  the perfect-bond matrix D (``set_interface``), and damage models change one layer's
+  properties (``set_damage``). Their parameters can be overridden per call with an
+  ``elements`` dict, e.g. ``{'interface3.compliance': tensor}``.
 """
 
 import math
@@ -42,6 +46,7 @@ import matplotlib.pyplot as plt
 from scipy import signal as sp_signal
 
 from .tmm_config import Material, SignalConfig, AcquisitionConfig, material_table, MATERIAL_FIT_KEYS
+from .tmm_elements import InterfaceElement, EffectiveMedium, state_to_wave
 
 FIG_WIDTH = 14  # default figure width (in). Fixed so importing never needs a display.
 
@@ -110,10 +115,15 @@ class TransferMatrixModel:
         reverse directions (a scalar applies to both). Default 0.
     half_space_delay : float or tuple[float, float], optional
         Delay tau_0 (s) of the input half-space reference plane. Default 0.
+    interfaces : dict[int, InterfaceElement], optional
+        Defect elements at interfaces: key ``l`` is the interface between layer
+        ``l - 1`` and layer ``l`` (1 <= l <= L - 1). Default: perfect bonds.
+    damage : dict[int, EffectiveMedium], optional
+        Damage models per layer. Default none.
     """
 
     def __init__(self, layers, signal=None, acquisition=None, device="cpu", dtype="float64", dispersion=False,
-                 half_space_phase=0.0, half_space_delay=0.0):
+                 half_space_phase=0.0, half_space_delay=0.0, interfaces=None, damage=None):
         self.signal = signal if signal is not None else SignalConfig()
         self.acquisition = acquisition if acquisition is not None else AcquisitionConfig()
         self.device = torch.device(device)
@@ -124,11 +134,17 @@ class TransferMatrixModel:
         self.half_space_phase = as_pair(half_space_phase)
         self.half_space_delay = as_pair(half_space_delay)
         self._cache = {}
+        self.interfaces, self.damage = {}, {}
         self.set_layers(layers)
+        for l, element in (interfaces or {}).items(): self.set_interface(l, element)
+        for l, element in (damage or {}).items(): self.set_damage(l, element)
 
     def __repr__(self):
-        names = " | ".join(m.name for m in self.layers)
-        return f"TransferMatrixModel([{names}], device={self.device}, dtype={self.dtype}, dispersion={self.dispersion})"
+        names = []
+        for l, m in enumerate(self.layers):
+            if l in self.interfaces: names.append(f"[{self.interfaces[l]}]")
+            names.append(m.name + (f" ({self.damage[l]})" if l in self.damage else ""))
+        return f"TransferMatrixModel([{' | '.join(names)}], device={self.device}, dtype={self.dtype}, dispersion={self.dispersion})"
 
     # -------------------------------------------------------------------------
     # Layers
@@ -187,12 +203,91 @@ class TransferMatrixModel:
             Layer to insert.
         """
         self.layers.insert(index, self._to_material(material))
+        # elements after the new layer move up by one
+        self.interfaces = {(l + 1 if l >= index else l): e for l, e in self.interfaces.items()}
+        self.damage = {(l + 1 if l >= index else l): e for l, e in self.damage.items()}
         self.invalidate_cache()
 
     def remove_layer(self, index):
-        """Remove the layer at ``index``."""
+        """Remove the layer at ``index`` (its damage model and the interface in front of it are dropped)."""
         self.layers.pop(index)
+        self.interfaces = {(l - 1 if l > index else l): e for l, e in self.interfaces.items() if l != index}
+        self.damage = {(l - 1 if l > index else l): e for l, e in self.damage.items() if l != index}
         self.invalidate_cache()
+
+    def set_interface(self, index, element):
+        """
+        Put a defect element at an interface, e.g. ``set_interface(4, SpringInterface(1e-13))``.
+
+        Parameters
+        ----------
+        index : int
+            Interface between layer ``index - 1`` and layer ``index`` (1 <= index <= L - 1).
+        element : InterfaceElement
+            Spring, mass-spring or gap element (``tmm_elements.py``). None removes it.
+        """
+        if element is None: return self.remove_interface(index)
+        if not 1 <= index <= len(self.layers) - 1: raise IndexError(f"interface index {index} outside 1..{len(self.layers) - 1}")
+        if not isinstance(element, InterfaceElement): raise TypeError("element must be an InterfaceElement")
+        self.interfaces[index] = element
+        self.invalidate_cache()
+
+    def remove_interface(self, index):
+        """Restore a perfect bond at interface ``index``."""
+        self.interfaces.pop(index, None)
+        self.invalidate_cache()
+
+    def set_damage(self, index, element):
+        """
+        Put a damage model on a layer, e.g. ``set_damage(3, EffectiveMedium(porosity=0.05))``.
+
+        Parameters
+        ----------
+        index : int
+            Layer index.
+        element : EffectiveMedium
+            Damage model. None removes it.
+        """
+        if element is None:
+            self.damage.pop(index, None)
+        else:
+            if not 0 <= index < len(self.layers): raise IndexError(f"layer index {index} outside 0..{len(self.layers) - 1}")
+            if not isinstance(element, EffectiveMedium): raise TypeError("element must be an EffectiveMedium")
+            self.damage[index] = element
+        self.invalidate_cache()
+
+    def element_tensors(self):
+        """
+        Current parameters of all defect elements as tensors of shape (1,).
+
+        Returns
+        -------
+        dict[str, torch.Tensor]
+            Keys ``'interface{l}.{name}'`` and ``'damage{l}.{name}'``.
+        """
+        out = {}
+        for prefix, elements in (("interface", self.interfaces), ("damage", self.damage)):
+            for l, e in elements.items():
+                for k, v in e.params.items(): out[f"{prefix}{l}.{k}"] = self.as_tensor([v])
+        return out
+
+    def _element_params(self, prefix, index, element, elements):
+        """Parameter tensors of one element, taking overrides from ``elements``."""
+        return {k: (elements[f"{prefix}{index}.{k}"] if elements and f"{prefix}{index}.{k}" in elements
+                    else self.as_tensor(v)) for k, v in element.params.items()}
+
+    def _apply_damage(self, props, elements=None, reverse=False):
+        """Layer properties with the damage models applied (``reverse``: props are in flipped order)."""
+        if not self.damage: return props
+        L = props["density"].shape[-1]
+        cols = {k: list(v.unbind(-1)) for k, v in props.items()}
+        for l, element in self.damage.items():
+            pos = L - 1 - l if reverse else l
+            layer = {k: cols[k][pos] for k in ("density", "sound_speed", "alpha0")}
+            new = element.apply(layer, self._element_params("damage", l, element, elements))
+            for k, v in new.items(): cols[k][pos] = v
+        shape = torch.broadcast_shapes(*[c.shape for col in cols.values() for c in col])
+        return {k: torch.stack([c.expand(shape) for c in col], -1) for k, col in cols.items()}
 
     def substack(self, indices):
         """
@@ -207,9 +302,13 @@ class TransferMatrixModel:
         -------
         TransferMatrixModel
         """
-        layers = self.layers[indices] if isinstance(indices, slice) else [self.layers[i] for i in indices]
-        return TransferMatrixModel(layers, self.signal, self.acquisition, self.device, self.dtype, self.dispersion,
-                                   tuple(self.half_space_phase.values()), tuple(self.half_space_delay.values()))
+        idx = list(range(len(self.layers)))[indices] if isinstance(indices, slice) else list(indices)
+        new = {old: i for i, old in enumerate(idx)}
+        interfaces = {new[l]: e.copy() for l, e in self.interfaces.items() if l in new and l - 1 in new and new[l] == new[l - 1] + 1}
+        damage = {new[l]: e.copy() for l, e in self.damage.items() if l in new}
+        return TransferMatrixModel([self.layers[i] for i in idx], self.signal, self.acquisition, self.device, self.dtype,
+                                   self.dispersion, tuple(self.half_space_phase.values()), tuple(self.half_space_delay.values()),
+                                   interfaces, damage)
 
     def invalidate_cache(self):
         """Clear cached transfer matrices (called whenever layers change)."""
@@ -353,7 +452,7 @@ class TransferMatrixModel:
         k, alpha = torch.broadcast_tensors(k, alpha)
         return torch.complex(alpha, k)
 
-    def transfer_matrix(self, props=None, freqs=None, return_layers=False):
+    def transfer_matrix(self, props=None, freqs=None, return_layers=False, elements=None):
         """
         Transfer matrix of the stack, T = Phi P_0 D_01 P_1 ... D_{L-2,L-1} P_{L-1}.
 
@@ -369,6 +468,8 @@ class TransferMatrixModel:
             Frequencies (F,). Defaults to ``self.freqs``.
         return_layers : bool, optional
             Also return the cumulative matrix after each layer.
+        elements : dict[str, torch.Tensor], optional
+            Overrides of defect-element parameters (see ``element_tensors``).
 
         Returns
         -------
@@ -376,12 +477,12 @@ class TransferMatrixModel:
             Complex, shape (..., F, 2, 2). With ``return_layers`` a tuple
             ``(T, T_layers)`` with ``T_layers`` of shape (L, ..., F, 2, 2).
         """
-        use_cache = props is None and freqs is None
+        use_cache = props is None and freqs is None and elements is None
         theta = self.half_space_theta(self.freqs if freqs is None else freqs)
         phi = torch.stack([torch.exp(1j * theta), torch.exp(-1j * theta)], -1)[..., None]   # rows of Phi: (..., F, 2, 1)
         if use_cache and "T" in self._cache and not return_layers: return phi * self._cache["T"]
 
-        out = self._scaled_transfer_matrix(props, freqs, return_layers)
+        out = self._scaled_transfer_matrix(props, freqs, return_layers, elements)
         stack = lambda m, s: torch.stack([torch.stack([m[0], m[1]], -1), torch.stack([m[2], m[3]], -1)], -2) * torch.exp(s)[..., None, None]
         T = stack(out[0], out[1])
         if use_cache: self._cache["T"] = T           # cached without Phi, so changing the half-space phase needs no invalidation
@@ -412,7 +513,7 @@ class TransferMatrixModel:
         phase, delay = self.as_tensor(phase)[..., None], self.as_tensor(delay)[..., None]
         return phase + 2 * math.pi * freqs * delay
 
-    def _scaled_transfer_matrix(self, props=None, freqs=None, return_layers=False):
+    def _scaled_transfer_matrix(self, props=None, freqs=None, return_layers=False, elements=None, reverse=False):
         """
         Transfer matrix with the growing factors exp(gamma_l d_l) taken out.
 
@@ -420,6 +521,17 @@ class TransferMatrixModel:
         where every factor in T_s has magnitude <= 1 for alpha >= 0. This avoids
         overflow for strongly attenuating layers / high frequencies (needed for
         the power-law attenuation, which grows quickly towards Nyquist).
+
+        Defect elements: damage models change the layer properties first; at an
+        interface with an element, D is replaced by G = W_n^-1 S W_m (``tmm_elements.py``),
+        whose own scale factor (gap layers) is added to log_scale.
+
+        Parameters
+        ----------
+        elements : dict[str, torch.Tensor], optional
+            Overrides of defect-element parameters.
+        reverse : bool, optional
+            ``props`` are in flipped (reverse-direction) order; element positions are mirrored.
 
         Returns
         -------
@@ -429,6 +541,10 @@ class TransferMatrixModel:
         """
         props = self.layer_tensors() if props is None else props
         freqs = self.freqs if freqs is None else freqs
+        props = self._apply_damage(props, elements, reverse)
+        L = props["density"].shape[-1]
+        at = {(L - l if reverse else l): (l, e) for l, e in self.interfaces.items()}   # position -> (original index, element)
+        omega = 2 * math.pi * freqs
 
         gamma = self.propagation_exponents(freqs, props)            # (..., L, F)
         gd = gamma * props["thickness"][..., None].to(gamma.dtype)
@@ -445,9 +561,18 @@ class TransferMatrixModel:
         history = [((a, b, c, d_), log_scale)] if return_layers else None
 
         for l in range(1, gamma.shape[-2]):
-            rl, tl, e2l = r[..., l - 1, :], t[..., l - 1, :], e2[..., l, :]
-            # T @ D_{l-1,l} @ P_l with D = [[1, r], [r, 1]] / t and P_l / exp(gamma_l d_l) = diag(1, e2_l)
-            a, b, c, d_ = ((a + b * rl) / tl, (a * rl + b) / tl * e2l, (c + d_ * rl) / tl, (c * rl + d_) / tl * e2l)
+            e2l = e2[..., l, :]
+            if l in at:
+                # T @ G @ P_l with the defect interface matrix G = W_{l-1}^-1 S W_l
+                index, element = at[l]
+                s, s_log = element.state_matrix(omega, self._element_params("interface", index, element, elements), self)
+                g00, g01, g10, g11 = state_to_wave(s, z[..., l - 1, None], z[..., l, None])
+                a, b, c, d_ = (a * g00 + b * g10, (a * g01 + b * g11) * e2l, c * g00 + d_ * g10, (c * g01 + d_ * g11) * e2l)
+                if s_log is not None: log_scale = log_scale + s_log
+            else:
+                rl, tl = r[..., l - 1, :], t[..., l - 1, :]
+                # T @ D_{l-1,l} @ P_l with D = [[1, r], [r, 1]] / t and P_l / exp(gamma_l d_l) = diag(1, e2_l)
+                a, b, c, d_ = ((a + b * rl) / tl, (a * rl + b) / tl * e2l, (c + d_ * rl) / tl, (c * rl + d_) / tl * e2l)
             log_scale = log_scale + gd[..., l, :]
             if return_layers: history.append(((a, b, c, d_), log_scale))
 
@@ -461,7 +586,7 @@ class TransferMatrixModel:
         """
         return self.transfer_matrix(props, freqs, return_layers=True)[1]
 
-    def responses(self, props=None, freqs=None, reverse=False, half_space_phase=None, half_space_delay=None):
+    def responses(self, props=None, freqs=None, reverse=False, half_space_phase=None, half_space_delay=None, elements=None):
         """
         Transmission and reflection responses from one transfer matrix evaluation.
 
@@ -476,6 +601,8 @@ class TransferMatrixModel:
         half_space_phase, half_space_delay : float or torch.Tensor, optional
             Override the input half-space phase phi_0 (rad) and delay tau_0 (s).
             Default: ``self.half_space_phase`` / ``self.half_space_delay`` for the direction.
+        elements : dict[str, torch.Tensor], optional
+            Overrides of defect-element parameters (see ``element_tensors``).
 
         Returns
         -------
@@ -484,14 +611,14 @@ class TransferMatrixModel:
             the half-space phase theta gives H_t exp(-i theta) and H_r exp(-2 i theta).
         """
         key = ("responses", reverse)
-        use_cache = props is None and freqs is None
+        use_cache = props is None and freqs is None and elements is None
         if use_cache and key in self._cache:
             H_t, H_r = self._cache[key]
         else:
             if reverse:
                 props = self.layer_tensors() if props is None else props
                 props = {k: v.flip(-1) for k, v in props.items()}
-            (a, b, c, d), log_scale = self._scaled_transfer_matrix(props, freqs)
+            (a, b, c, d), log_scale = self._scaled_transfer_matrix(props, freqs, elements=elements, reverse=reverse)
             H_t, H_r = torch.exp(-log_scale) / a, c / a          # 1 / T_00 and T_10 / T_00 (scale cancels)
             if use_cache: self._cache[key] = (H_t, H_r)
         theta = self.half_space_theta(self.freqs if freqs is None else freqs, reverse, half_space_phase, half_space_delay)

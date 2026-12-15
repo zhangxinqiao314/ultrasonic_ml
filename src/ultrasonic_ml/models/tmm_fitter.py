@@ -377,12 +377,18 @@ class TMMFitter:
         nearly degenerate with the source t0 unless the echo carries signal.
     max_half_space_delay : float, optional
         Bound |tau_0| (s). Default 0.5 us.
+    fit_source : bool or set[str], optional
+        Source (Morlet) parameters to fit: True (all of ``amplitude, f_c, sigma, t0, phase``),
+        False (none: keep the matched-filter initialization), or a subset. Default True.
+    fit_echo_gain : bool, optional
+        Fit the echo / transmission gain. Default True.
     """
 
     def __init__(self, model, data, fit_layers, fit_params=None, tie=None, channel_weights=None, fit_window=None,
                  echo_start="auto", guard=0.3e-6, main_bang_search=5e-6, smooth_weight=1e-2,
                  device=None, dtype=None, pad_after=None, progress=True,
-                 fit_half_space_phase=True, fit_half_space_delay=False, max_half_space_delay=0.5e-6):
+                 fit_half_space_phase=True, fit_half_space_delay=False, max_half_space_delay=0.5e-6,
+                 fit_source=True, fit_echo_gain=True):
         self.progress = progress
         self.model = model.to(device or model.device, dtype or model.dtype)
         self.data = data
@@ -398,6 +404,10 @@ class TMMFitter:
         for l, overrides in (fit_params or {}).items(): self.fit_params[self.tie.get(l, l)].update(overrides)
 
         self.smooth_weight = smooth_weight
+        all_source = set(SOURCE_KEYS) | {"phase"}
+        self.fit_source = all_source if fit_source is True else set() if fit_source is False else set(fit_source)
+        if self.fit_source - all_source: raise ValueError(f"unknown source keys {self.fit_source - all_source}")
+        self.fit_echo_gain = fit_echo_gain
         self.channel_kinds = [_channel_info(c) for c in data.channels]
         self.directions = sorted({d for _, d in self.channel_kinds})
         weights = channel_weights or {}
@@ -476,16 +486,7 @@ class TMMFitter:
         float
             End of the main bang (s).
         """
-        t = self.data.time
-        k = max(int(round(step_window / self.data.dt)), 1)
-        level = self.model.acquisition.clip_level or np.abs(raw).max()
-        jumps = np.abs(raw[k:] - raw[:-k]) > step_fraction * level
-        jumps &= t[k:] <= t[0] + search
-        if jumps.any(): return t[np.flatnonzero(jumps)[-1] + k]
-        env = np.abs(sp_signal.hilbert(y))
-        peak = np.argmax(env * (t <= t[0] + search))
-        below = np.flatnonzero(env[peak:] < 0.1 * env[peak])
-        return t[peak + below[0]] if len(below) else t[peak]
+        return main_bang_end(raw, y, self.data.time, self.model.acquisition.clip_level, search, step_window, step_fraction)
 
     def _init_sources(self, f_c_factors=(0.7, 0.85, 1.0, 1.15, 1.3), sigmas=(0.2e-6, 0.3e-6, 0.45e-6, 0.65e-6, 0.9e-6)):
         """
@@ -562,10 +563,11 @@ class TMMFitter:
 
         amp_hi = float(best["amplitude"].max()) * 4 + 1e-6
         self.source_bounds["amplitude"] = (0.0, amp_hi)
-        self._source_u = {k: torch.nn.Parameter(self._inverse(m.as_tensor(best[k]), *self.source_bounds[k]))
+        maybe = lambda x, fit: torch.nn.Parameter(x) if fit else x
+        self._source_u = {k: maybe(self._inverse(m.as_tensor(best[k]), *self.source_bounds[k]), k in self.fit_source)
                           for k in SOURCE_KEYS}
-        self._phase = torch.nn.Parameter(m.as_tensor(best["phase"]))
-        self._log_gain = torch.nn.Parameter(torch.zeros(1, dtype=self.dtype, device=self.device))  # echo / transmission gain
+        self._phase = maybe(m.as_tensor(best["phase"]), "phase" in self.fit_source)
+        self._log_gain = maybe(torch.zeros(1, dtype=self.dtype, device=self.device), self.fit_echo_gain)  # echo / transmission gain
         self.init_score = best["score"]
 
     # -------------------------------------------------------------------------
@@ -643,7 +645,8 @@ class TMMFitter:
     def parameters(self):
         """All trainable tensors."""
         hs = [p for p, fit in ((self._hs_phase, self.fit_half_space["phase"]), (self._hs_delay_u, self.fit_half_space["delay"])) if fit]
-        return list(self._material_u.values()) + list(self._source_u.values()) + [self._phase, self._log_gain] + hs
+        params = list(self._material_u.values()) + list(self._source_u.values()) + [self._phase, self._log_gain] + hs
+        return [p for p in params if p.requires_grad]
 
     def param_groups(self, lr_scale=1.0):
         """
@@ -669,11 +672,12 @@ class TMMFitter:
             step = MATERIAL_STEPS[key](abs(p.value))
             groups.append({"params": [u], "lr": lr_scale * step / ((p.upper - p.lower) / 2)})
         for key, u in self._source_u.items():
+            if not u.requires_grad: continue
             lo, hi = self.source_bounds[key]
             step = SOURCE_STEPS[key] if key != "amplitude" else SOURCE_STEPS[key] * hi
             groups.append({"params": [u], "lr": lr_scale * step / ((hi - lo) / 2)})
-        groups.append({"params": [self._phase], "lr": lr_scale * SOURCE_STEPS["phase"]})
-        groups.append({"params": [self._log_gain], "lr": lr_scale * SOURCE_STEPS["log_gain"]})
+        if self._phase.requires_grad: groups.append({"params": [self._phase], "lr": lr_scale * SOURCE_STEPS["phase"]})
+        if self._log_gain.requires_grad: groups.append({"params": [self._log_gain], "lr": lr_scale * SOURCE_STEPS["log_gain"]})
         if self.fit_half_space["phase"]:
             groups.append({"params": [self._hs_phase], "lr": lr_scale * SOURCE_STEPS["phase"]})
         if self.fit_half_space["delay"]:
@@ -1098,6 +1102,48 @@ class TMMFitter:
 # -----------------------------------------------------------------------------
 # Utilities
 # -----------------------------------------------------------------------------
+
+def main_bang_end(raw, y, time, clip_level, search, step_window=50e-9, step_fraction=0.2):
+    """
+    End time (s) of the electrical main bang in an echo record.
+
+    The pulser drive and switching edges jump by hundreds of mV within tens of ns,
+    while acoustic signals at a few MHz change by a few mV per sample. The main
+    bang is taken to end at the last jump larger than ``step_fraction * clip_level``
+    within ``step_window``, searching the first ``search`` seconds. Falls back to
+    the decay of the bandpassed envelope below 10 % of its peak.
+
+    Parameters
+    ----------
+    raw, y : numpy.ndarray
+        Raw and bandpassed echo waveform (N,).
+    time : numpy.ndarray
+        Time axis (s), shape (N,).
+    clip_level : float or None
+        Oscilloscope clip level; None uses max |raw|.
+    search : float
+        Search window from the start of the record (s).
+    step_window : float, optional
+        Time over which a jump is measured (s). Default 50 ns.
+    step_fraction : float, optional
+        Jump threshold as a fraction of the clip level. Default 0.2.
+
+    Returns
+    -------
+    float
+        End of the main bang (s).
+    """
+    t = np.asarray(time)
+    k = max(int(round(step_window / (t[1] - t[0]))), 1)
+    level = clip_level or np.abs(raw).max()
+    jumps = np.abs(raw[k:] - raw[:-k]) > step_fraction * level
+    jumps &= t[k:] <= t[0] + search
+    if jumps.any(): return t[np.flatnonzero(jumps)[-1] + k]
+    env = np.abs(sp_signal.hilbert(y))
+    peak = np.argmax(env * (t <= t[0] + search))
+    below = np.flatnonzero(env[peak:] < 0.1 * env[peak])
+    return t[peak + below[0]] if len(below) else t[peak]
+
 
 def _weighted_median(x, w):
     """Weighted median of ``x``."""

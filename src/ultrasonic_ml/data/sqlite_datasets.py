@@ -46,7 +46,6 @@ class AcousticSQlite:
         self.parameters_table = "parameters"
 
         self.connect()
-        # print('setting parameters')
         self.waveform_columns = self.get_waveform_columns()
         self.parameters = self.get_sqlite_parameters()
         self.initialize_frequency_parameters()

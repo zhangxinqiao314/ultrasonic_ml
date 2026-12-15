@@ -308,6 +308,146 @@ def stack_from_names(names, materials=None):
     return [materials[n].replace() for n in names]
 
 
+def combine_layers(stack, indices, name=None, f=None):
+    """
+    Replace adjacent thin layers with one effective layer.
+
+    The effective layer keeps the total thickness, the areal mass and the series
+    stiffness of the layers it replaces, so its response matches theirs when every
+    layer is much thinner than the wavelength (``wavelength_table`` regime ``thin film``)::
+
+        D       = sum(d_i)
+        rho_eff = sum(rho_i d_i) / D                 (areal mass rho * D is kept)
+        D / M   = sum(d_i / M_i),  M_i = rho_i c_i^2 (springs in series, uniaxial strain)
+        c_eff   = sqrt(M / rho_eff)
+        alpha0  = sum(alpha_i(f_ref) d_i) / D        (total loss at f_ref is kept)
+        n_eff   = sum(alpha_i d_i n_i) / sum(alpha_i d_i)   (loss-weighted exponent, approximate)
+
+    The time of flight through the effective layer, D / c_eff, is not exactly the sum of
+    d_i / c_i. The difference is small only in the thin-film limit, so do not combine
+    layers whose echoes are resolved in time.
+
+    Parameters
+    ----------
+    stack : list[Material]
+        Layers ordered from input to output.
+    indices : list[int]
+        Adjacent layer indices to combine (e.g. ``[2, 3]``). Half-spaces (d = 0) are not allowed.
+    name : str, optional
+        Name of the effective layer. Default joins the layer names with ``'+'``.
+    f : float, optional
+        Frequency in Hz. If given, print a warning when the combined thickness is
+        not below a tenth of the effective wavelength.
+
+    Returns
+    -------
+    list[Material]
+        New stack with the layers in ``indices`` replaced by one ``Material``.
+        The input stack is not modified.
+    """
+    idx = sorted(indices)
+    if idx != list(range(idx[0], idx[-1] + 1)): raise ValueError(f"layers {indices} are not adjacent")
+    layers = [stack[i] for i in idx]
+    if any(m.thickness <= 0 for m in layers): raise ValueError("cannot combine half-spaces (thickness 0)")
+
+    d = np.array([m.thickness for m in layers])
+    rho = np.array([m.density for m in layers])
+    M = np.array([m.modulus for m in layers])
+    D = d.sum()
+    rho_eff = (rho * d).sum() / D
+    M_eff = D / (d / M).sum()
+    f_ref = layers[0].f_ref
+    # attenuation of each layer evaluated at the common reference frequency
+    loss = np.array([m.alpha0 * (f_ref / m.f_ref) ** m.alpha_power for m in layers]) * d
+    alpha0 = loss.sum() / D
+    alpha_power = (loss * [m.alpha_power for m in layers]).sum() / loss.sum() if loss.sum() > 0 else layers[0].alpha_power
+
+    eff = Material(name or "+".join(m.name for m in layers), density=float(rho_eff),
+                   sound_speed=float(np.sqrt(M_eff / rho_eff)), thickness=float(D),
+                   alpha0=float(alpha0), alpha_power=float(alpha_power), f_ref=f_ref,
+                   name_mpl=name or "+".join(m.name_mpl for m in layers))
+    if f is not None and D >= eff.wavelength(f) / 10:
+        print(f"Warning: combined thickness {D * 1e6:.3g} um is not below lambda/10 = "
+              f"{eff.wavelength(f) / 10 * 1e6:.3g} um at {f / 1e6:.3g} MHz; the effective layer is approximate.")
+    return list(stack[:idx[0]]) + [eff] + list(stack[idx[-1] + 1:])
+
+
+def wavelength_table(stack, f, feature_sizes=None, pulse_cycles=3.0, verbose=True):
+    """
+    Compare the wavelength in each stack material with its thickness and feature size.
+
+    Regimes used for the ``layer_regime`` column (d = thickness, lam = wavelength):
+
+    * ``half-space`` : d = 0, only the impedance enters.
+    * ``thin film`` : d < lam / 10. The layer acts as a lumped mass (rho * d) plus a
+      spring (M / d); c and rho cannot be separated, so combine it with neighbours
+      or fix one of them.
+    * ``interference`` : lam / 10 <= d < pulse length / 2. Echoes from the two faces
+      overlap in time; the layer is resolved only through the spectrum.
+    * ``resolved`` : d >= pulse length / 2 = pulse_cycles * lam / 2. Front and back
+      echoes are separate in time.
+
+    Regimes used for the ``feature_regime`` column (a = feature size, k a = 2 pi a / lam):
+
+    * ``effective medium`` : k a < 0.3. Features (particles, pores, cracks) only change
+      the average rho, c and attenuation (Rayleigh scattering, alpha ~ f^4).
+    * ``stochastic scattering`` : 0.3 <= k a < 3. Strong, frequency-dependent
+      scattering loss; expect large attenuation.
+    * ``geometric`` : k a >= 3. Features reflect like interfaces and can give their own
+      echoes (e.g. a delamination wider than the beam footprint along the beam axis).
+
+    Parameters
+    ----------
+    stack : list[Material]
+        Layers ordered from input to output (e.g. from ``stack_from_names``).
+    f : float
+        Frequency in Hz, usually the transducer centre frequency.
+    feature_sizes : dict[str, float] or list[float], optional
+        Estimated feature size in m for each material (particle size, pore or crack
+        size, grain size), keyed by material name or given in stack order.
+        Missing entries are left blank.
+    pulse_cycles : float, optional
+        Pulse length in cycles, used for the ``resolved`` threshold. Default 3.
+    verbose : bool, optional
+        Print the table. Default True.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per layer with sound speed, wavelength, thickness, d / lam, the
+        two-way attenuation loss through the layer in dB, and the two regimes.
+    """
+    if isinstance(feature_sizes, (list, tuple, np.ndarray)):
+        feature_sizes = {i: a for i, a in enumerate(feature_sizes)}
+    feature_sizes = feature_sizes or {}
+    rows = []
+    for i, m in enumerate(stack):
+        lam = m.wavelength(f)
+        d = m.thickness
+        if d == 0: layer_regime = "half-space"
+        elif d < lam / 10: layer_regime = "thin film"
+        elif d < pulse_cycles * lam / 2: layer_regime = "interference"
+        else: layer_regime = "resolved"
+        a = feature_sizes.get(m.name, feature_sizes.get(i))
+        ka = 2 * np.pi * a / lam if a is not None else np.nan
+        if a is None: feature_regime = ""
+        elif ka < 0.3: feature_regime = "effective medium"
+        elif ka < 3: feature_regime = "stochastic scattering"
+        else: feature_regime = "geometric"
+        alpha = m.alpha0 * (f / m.f_ref) ** m.alpha_power
+        rows.append({"layer": i, "name": m.name, "c (m/s)": m.sound_speed, "lambda (um)": lam * 1e6,
+                     "d (um)": d * 1e6, "d/lambda": d / lam, "loss 2-way (dB)": 2 * 8.686 * alpha * d,
+                     "layer_regime": layer_regime,
+                     "feature (um)": a * 1e6 if a is not None else np.nan, "ka": ka,
+                     "feature_regime": feature_regime})
+    df = pd.DataFrame(rows)
+    if verbose:
+        print(f"f = {f / 1e6:.3g} MHz, pulse = {pulse_cycles:g} cycles")
+        with pd.option_context("display.float_format", "{:.3g}".format, "display.width", 200):
+            print(df.to_string(index=False))
+    return df
+
+
 # -----------------------------------------------------------------------------
 # Fit parameters
 # -----------------------------------------------------------------------------
@@ -315,29 +455,63 @@ def stack_from_names(names, materials=None):
 @dataclass
 class FitParam:
     """
-    One fitted quantity with box bounds.
+    One fitted quantity with box bounds, and optionally a prior.
 
-    Inside the fitter the value is reparametrized as
-    ``lower + (upper - lower) * (tanh(u) / 2 + 0.5)``, the same bounded
-    activation used in ``morlet_fitter.py``.
+    Inside the fitters the optimizer works with an unbounded variable u:
+
+    * ``transform='tanh'`` : value = lower + (upper - lower) * (tanh(u) / 2 + 0.5),
+      the bounded activation used in ``morlet_fitter.py``. For properties with
+      physical bounds and a nominal value near the middle of the range.
+    * ``transform='log'`` : the same bounded map applied to log(value), so steps are
+      relative. For scale parameters spanning orders of magnitude (interface
+      compliance, attenuation, gap thickness). Requires lower > 0.
+    * ``transform='none'`` : value = u, unbounded (e.g. phases).
+
+    ``TMMFitter`` only uses ``value``, ``lower``, ``upper`` and ``fit`` (always tanh).
+    The other fields are used by ``RecordFitter`` (``tmm_records.py``).
 
     Parameters
     ----------
     value : float
-        Initial value (SI units).
+        Initial (nominal) value in SI units.
     lower, upper : float
         Bounds.
     fit : bool, optional
         If False the value is held fixed. Default True.
+    prior_sigma : float, optional
+        Width of a Gaussian prior centred on ``value``: the loss gets
+        ((v - value) / prior_sigma)^2, or ((log v - log value) / prior_sigma)^2 for
+        ``transform='log'`` (prior_sigma is then a relative width). None: no prior.
+    transform : str, optional
+        ``'tanh'`` (default), ``'log'`` or ``'none'``.
+    per_record : bool, optional
+        One value per record instead of one shared value. Default False.
+    sparsity : float, optional
+        Weight of an L1 penalty that pulls the value towards ``lower`` (used for
+        defect strengths, whose lower bound means "no defect"). Default 0.
+    step : float, optional
+        Initial optimizer step: physical units for 'tanh' / 'none', relative (log) units
+        for 'log'. Default chosen by the fitter.
     """
     value: float
     lower: float
     upper: float
     fit: bool = True
+    prior_sigma: float | None = None
+    transform: str = "tanh"
+    per_record: bool = False
+    sparsity: float = 0.0
+    step: float | None = None
 
     def __post_init__(self):
-        if not self.lower <= self.value <= self.upper:
+        if self.transform not in ("tanh", "log", "none"): raise ValueError(f"unknown transform {self.transform!r}")
+        if self.transform == "log" and self.lower <= 0: raise ValueError("transform='log' needs lower > 0")
+        if self.transform != "none" and not self.lower <= self.value <= self.upper:
             raise ValueError(f"FitParam value {self.value} outside [{self.lower}, {self.upper}]")
+
+    def replace(self, **changes):
+        """Return a copy with the given fields changed."""
+        return replace(self, **changes)
 
 
 # material properties the fitter knows about, in Material field names
