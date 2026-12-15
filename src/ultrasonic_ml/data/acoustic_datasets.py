@@ -12,6 +12,8 @@ os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE" # Disable HDF5 file locking, TODO:
 import ast
 import json
 import itertools
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator
@@ -299,23 +301,21 @@ class AcousticDatabase:
                 'value': db.parameters['scannerPort'],
                 'description': 'Scanner port name' }
             
-        # repeat measurement specific parameters
-        if 'multi' in parameters['experiment']['value'] or 'repeat' in parameters['experiment']['value']:
-            parameters['scanInterval'] =  {
-                'value': db.parameters['scanInterval'], 
+        # timing parameters, all experiment types
+        for k in ['pulseInterval', 'experimentTime']:
+            parameters[k] = {
+                'value': db.parameters[k],
                 'unit': 's',
-                'description': 'For multi scans: Minimum time between start of scans'}
+                'description': ''}
+        # repeated scan parameters
+        if parameters['experiment']['value'] in ('single scan', 'multi scan'):
+            parameters['scanInterval'] = {
+                'value': db.parameters['scanInterval'],
+                'unit': 's',
+                'description': ''}
             parameters['numberOfScans'] = {
                 'value': db.parameters['numberOfScans'],
-                'description': 'For multi scans: Number of times to run the scan'}
-            parameters['pulseInterval'] = {
-                'value': db.parameters['pulseInterval'],
-                'unit': 's',
-                'description': 'For repeat pulse: Minimum time between pulse collection, in seconds' }
-            parameters['experimentTime'] = {
-                'value': db.parameters['experimentTime'],
-                'unit': 's',
-                'description': 'For repeat pulse: Time to collect data, in seconds' }
+                'description': ''}
         # sweep specific parameters
         if 'sweep' in parameters['experiment']['value']:
             parameters['sweepParameters'] = {
@@ -863,6 +863,17 @@ class AcousticDatabase:
         dtypes = [h5py.string_dtype() if values[k].dtype == object else values[k].dtype for k in keys]
         self.setup_indexed_parameters(keys, shapes, dtypes)
         self.fill_indexed_parameter(keys, [values[k] for k in keys], shapes)
+        self._warn_stale_instruments()
+
+    def _warn_stale_instruments(self):
+        '''Warn about instrument keys (from `match_instrument`) whose shape no longer matches time_collected.
+        They are not replaced by `write_indexed_parameters`, so they go stale when the record layout changes.'''
+        with self.open_h5('r') as h5:
+            ip = h5['indexed_parameters']
+            if 'time_collected' not in ip: return
+            shape = ip['time_collected'].shape
+            stale = sorted({ip[k].attrs['instrument'] for k in ip if ip[k].attrs.get('source') == 'instrument' and ip[k].shape != shape})
+        if stale: print(f'Warning: matched instrument data {stale} no longer fits the records, re-run match_instrument')
 
     def get_indexed_parameter(self, key: str) -> np.ndarray:
         '''Read one indexed parameter from the HDF5 file, e.g. to match `time_collected` to an instrument dataset.
@@ -879,6 +890,220 @@ class AcousticDatabase:
         '''
         with self.open_h5('r') as h5:
             return h5['indexed_parameters'][key][()]
+
+    # -------------------------------------------------------------------------
+    # Instrument Matching
+    # -------------------------------------------------------------------------
+
+    def match_instrument(self, instrument, variables: list | None = None, method: str = 'window', window: float | None = None,
+                         tol: float | None = None, min_samples: int = 1, on_gap: str = 'nan', prefix: str = '',
+                         max_consecutive_gaps: int = 25):
+        '''Match each record's `time_collected` to an instrument (e.g. a `PressureDataset`) and write the result to
+        indexed_parameters, with the shape of time_collected::
+
+            <prefix><variable>        matched value (NaN where there is no reading, see on_gap)
+            <prefix><variable>_dt     matched reading time - time_collected, in seconds
+            <prefix><variable>_std    'window' only: standard deviation in the window
+            <prefix><variable>_n      'window' only: number of readings in the window
+
+        Each dataset gets attrs: source='instrument', instrument, instrument_h5, variable, unit, method, window, tol.
+        Only the `instrument_datasets.Instrument` interface is used, so any instrument file format works.
+
+        Parameters
+        ----------
+        instrument : Instrument
+            The instrument, e.g. a PressureDataset.
+        variables : list | None, optional
+            The variables to match, by default all of the instrument's variables.
+        method : str, optional
+            'window' (default): mean over [t - window, t]. time_collected is stamped after the acquisition,
+            so the window covers it. 'nearest': the reading nearest to t.
+        window : float | None, optional
+            Window length in seconds, required for 'window' (e.g. the acquisition time of one record).
+        tol : float | None, optional
+            'nearest' only: max |dt| in seconds for a reading to count as a match, by default the spacing between
+            consecutive records (`collection_spacing`). 'window' uses the window itself: a gap is a window with
+            fewer than min_samples.
+        min_samples : int, optional
+            'window' only: min readings in a window, by default 1.
+        on_gap : str, optional
+            Records with a time but no matching reading: 'nan' (default) writes NaN and prints a summary,
+            'raise' raises a ValueError with the summary and writes nothing.
+        prefix : str, optional
+            Prefix of the written keys, e.g. to avoid a clash with an existing (non-instrument) indexed parameter.
+        max_consecutive_gaps : int, optional
+            More than this many consecutive records (in time) without a match usually means the instrument's timezone
+            is wrong. The timezone is then asked for (default US Eastern), the instrument is rebuilt with it and matched
+            again. Raises a ValueError if it still fails, or the instrument cannot change timezone. By default 25.
+        '''
+        if method not in ('window', 'nearest'): raise ValueError(f"method must be 'window' or 'nearest', not {method!r}")
+        if on_gap not in ('nan', 'raise'): raise ValueError(f"on_gap must be 'nan' or 'raise', not {on_gap!r}")
+        if method == 'window' and window is None: raise ValueError("method='window' needs a window length in seconds")
+
+        t = self.get_indexed_parameter('time_collected').astype('f8')
+        has_time = np.isfinite(t) # NaN where there is no record (e.g. an incomplete scan)
+        if method == 'nearest' and tol is None: tol = self.collection_spacing(t)
+
+        while True:
+            values, attrs, summaries, longest = self._match_variables(instrument, variables, method, t, window, tol, min_samples, prefix)
+            if longest <= max_consecutive_gaps: break
+            message = '\n'.join(summaries) + f'\n{longest} consecutive records have no matching reading (max {max_consecutive_gaps})'
+            timezone = self._ask_timezone(instrument, message)
+            print(f'Rebuilding {instrument.group_name} with timezone {timezone}')
+            instrument.set_timezone(timezone)
+
+        if summaries and on_gap == 'raise': raise ValueError('\n'.join(summaries))
+        for s in summaries: print(s)
+
+        # never overwrite a non-instrument key (e.g. a swept parameter)
+        with self.open_h5('r') as h5:
+            ip = h5['indexed_parameters']
+            clash = [k for k in values if k in ip and ip[k].attrs.get('source') != 'instrument']
+        if clash: raise ValueError(f'{clash} already exist in indexed_parameters and are not instrument data, pass a prefix')
+
+        keys = list(values)
+        self.setup_indexed_parameters(keys, [t.shape] * len(keys), ['f8'] * len(keys))
+        with self.open_h5() as h5:
+            for k in keys:
+                h5['indexed_parameters'][k][...] = values[k]
+                h5['indexed_parameters'][k].attrs.update(attrs[k])
+        print(f'Wrote {keys} to indexed_parameters ({int(has_time.sum())} records)')
+
+    def _match_variables(self, instrument, variables, method, t, window, tol, min_samples, prefix) -> tuple[dict, dict, list, int]:
+        '''Match every variable once (see `match_instrument`).
+
+        Returns
+        -------
+        tuple[dict, dict, list, int]
+            {key: values}, {key: attrs}, gap summaries, and the longest run of consecutive records without a match.
+        '''
+        has_time = np.isfinite(t)
+        values, attrs, summaries, longest = {}, {}, [], 0
+        for variable in variables or instrument.variables:
+            if method == 'window':
+                match = instrument.window_mean(t, window, min_samples=min_samples, variable=variable)
+                gap = has_time & (match['n'] < max(min_samples, 1))
+                out = {'': match[variable], '_dt': match['dt'], '_std': match['std'], '_n': match['n'].astype('f8')}
+            else:
+                match = instrument.nearest(t, max_dt=tol, variable=variable)
+                gap = has_time & ~(np.abs(match['dt']) <= tol)
+                out = {'': match[variable], '_dt': match['dt']}
+            if gap.any():
+                summaries.append(self._gap_summary(instrument, variable, t, gap, match['dt'], method))
+                longest = max(longest, self._longest_gap_run(t, gap))
+
+            unit = instrument.units.get(variable, '')
+            for suffix, value in out.items():
+                key = f'{prefix}{variable}{suffix}'
+                values[key] = value
+                attrs[key] = dict(source='instrument', instrument=instrument.group_name, instrument_h5=str(instrument.h5_name),
+                                  variable=variable, unit={'': unit, '_std': unit, '_dt': 's', '_n': ''}[suffix], method=method,
+                                  window=np.nan if window is None else float(window), tol=np.nan if tol is None else float(tol))
+        return values, attrs, summaries, longest
+
+    @staticmethod
+    def _longest_gap_run(t: np.ndarray, gap: np.ndarray) -> int:
+        '''Longest run of consecutive records (sorted by time_collected) without a match.'''
+        finite = np.isfinite(t)
+        is_gap = gap[finite][np.argsort(t[finite])].astype(int)
+        edges = np.flatnonzero(np.diff(np.r_[0, is_gap, 0]))
+        return int((edges[1::2] - edges[::2]).max()) if len(edges) else 0
+
+    @staticmethod
+    def _ask_timezone(instrument, message: str, default: str = 'America/New_York') -> str:
+        '''Ask for the instrument's timezone after a long run of unmatched records.
+
+        Parameters
+        ----------
+        instrument : Instrument
+            The instrument; must have `set_timezone` and `timezone`.
+        message : str
+            The gap summary, shown before the question and in any error.
+        default : str, optional
+            The timezone used when the answer is empty, by default 'America/New_York'.
+
+        Returns
+        -------
+        str
+            The IANA timezone to rebuild the instrument with.
+
+        Raises
+        ------
+        ValueError
+            If the instrument cannot change timezone, no answer can be given (non-interactive run), the timezone is
+            unknown, or it is the one already used (so rebuilding cannot help).
+        '''
+        if not hasattr(instrument, 'set_timezone'): raise ValueError(message + '\nThe instrument cannot change timezone.')
+        print(message)
+        try: answer = input(f"Timezone of the {instrument.group_name} log (IANA name, empty for {default}): ").strip() or default
+        except EOFError: raise ValueError(message + '\nNo timezone given (non-interactive run).') from None
+        try: ZoneInfo(answer)
+        except Exception: raise ValueError(message + f'\nUnknown timezone {answer!r}.') from None
+        if answer == str(instrument.timezone): raise ValueError(message + f'\nThe instrument already uses {answer}, so the timezone is not the cause.')
+        return answer
+
+    def collection_spacing(self, t: np.ndarray | None = None) -> float:
+        '''Median time between consecutive records, in seconds: the default matching tolerance in `match_instrument`.
+
+        Parameters
+        ----------
+        t : np.ndarray | None, optional
+            time_collected, any shape, by default read from indexed_parameters.
+
+        Returns
+        -------
+        float
+            The median spacing of the sorted, finite collection times (NaN with fewer than two records).
+        '''
+        if t is None: t = self.get_indexed_parameter('time_collected')
+        t = np.unique(np.asarray(t, dtype='f8')[np.isfinite(t)]) # sorted, no repeats
+        return float(np.median(np.diff(t))) if len(t) > 1 else np.nan
+
+    @staticmethod
+    def _gap_summary(instrument, variable: str, t: np.ndarray, gap: np.ndarray, dt: np.ndarray, method: str, max_spans: int = 5) -> str:
+        '''Describe records with no matching reading: count, largest |dt|, and the time spans they fall in,
+        e.g. before the instrument log starts.
+
+        Parameters
+        ----------
+        instrument : Instrument
+            The instrument.
+        variable : str
+            The matched variable.
+        t : np.ndarray
+            time_collected, any shape.
+        gap : np.ndarray
+            True for records with a time but no match.
+        dt : np.ndarray
+            Matched reading time - time_collected.
+        method : str
+            The matching method.
+        max_spans : int, optional
+            Max number of spans listed, by default 5.
+
+        Returns
+        -------
+        str
+            The summary.
+        '''
+        times, is_gap = t[np.isfinite(t)], gap[np.isfinite(t)]
+        order = np.argsort(times)
+        times, is_gap = times[order], is_gap[order]
+        # runs of consecutive (in time) records without a match
+        edges = np.flatnonzero(np.diff(np.r_[0, is_gap.astype(int), 0]))
+        spans = list(zip(edges[::2], edges[1::2]))
+
+        tz = getattr(instrument, 'timezone', None)
+        fmt = lambda s: datetime.fromtimestamp(s, tz).strftime('%Y-%m-%d %H:%M:%S')
+        log_start, log_end = (instrument.time[0], instrument.time[-1]) if len(getattr(instrument, 'time', [])) else (np.nan, np.nan)
+        lines = []
+        for a, b in spans[:max_spans]:
+            where = ' (before the log starts)' if times[b - 1] < log_start else ' (after the log ends)' if times[a] > log_end else ''
+            lines.append(f'    {b - a} records {fmt(times[a])} -> {fmt(times[b - 1])}{where}')
+        if len(spans) > max_spans: lines.append(f'    ... and {len(spans) - max_spans} more spans')
+        worst = f', largest |dt| {np.nanmax(np.abs(dt[gap])):.3g} s' if method == 'nearest' else ''
+        return (f'{instrument.group_name}/{variable}: {int(gap.sum())} of {int(np.isfinite(t).sum())} records '
+                f'have no matching reading (written as NaN){worst}:\n' + '\n'.join(lines))
 
     def idx_sqlite_data_generator(self) -> Iterator[tuple[tuple, np.ndarray]]:
         '''Generate (index, waveform) pairs from the SQLite files for filling the raw dataset, in chunk order.
