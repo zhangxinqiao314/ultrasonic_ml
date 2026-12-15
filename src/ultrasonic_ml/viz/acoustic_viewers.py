@@ -1,9 +1,10 @@
 '''Interactive HoloViz (panel / holoviews) viewers for the datasets of an `AcousticDatabase` HDF5 file.
 
 Layout of every viewer: a position plot on top (choose the position), line plots or scalograms of the selected
-position below (choose the sample)::
+position below (choose the sample). A second tab correlates the selected dataset with an indexed parameter
+(e.g. pressure from `AcousticDatabase.match_instrument`)::
 
-    AcousticViewer        (W, *position, samples): file handle, caches, line plots, scalograms, launch
+    AcousticViewer        (W, *position, samples): file handle, caches, line plots, scalograms, correlation tab, launch
     |-- AcousticScanViewer   position = (x, z): one spatial image per channel on top
     |-- AcousticSweepViewer  position = (s,):   one sweep line plot (all channels) on top
 '''
@@ -13,13 +14,15 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+from scipy.stats import spearmanr
+from tqdm import tqdm
 
 import param
 import panel as pn
 import holoviews as hv
 from holoviews import streams
 
-from bokeh.models import CustomJSTickFormatter
+from bokeh.models import CustomJS, CustomJSTickFormatter
 
 
 # Image transforms for complex datasets, selectable from the 'component' dropdown
@@ -27,6 +30,78 @@ COMPONENTS = {'abs': np.abs, 'angle': np.angle, 'real': np.real}
 
 # Display order for datasets in the dropdown; anything else found in the group is appended
 DATASET_ORDER = ['waveforms', 'hilbert', 'x_corr', 'fft_data', 'cwt', 'tof', 'amplitude']
+
+# indexed_parameters that are bookkeeping, never offered for correlation
+SKIP_INDEXED = ('collection_index', 'row_in_file', 'valid', 'file_index')
+
+
+class RangeColorLink:
+    '''Links line plot y ranges to the colour range of the spatial images, in the browser (CustomJS), so zooming a line
+    plot (scroll, box, pan, reset) recolours the images instantly without a server round trip.
+
+    Bokeh models are created per browser session, so they are grouped by the session's root model id. The line plot
+    hook registers the y range of every channel, the image hook registers the image's colour mapper; whichever runs
+    second wires them. Each mapper is tagged with the line plot (spec label) it follows, so changing the component
+    (e.g. abs -> angle) switches which plot drives it. On re-render, the image hook re-applies the current range, so a
+    new sample or position keeps the zoom.
+    '''
+    JS = "if (m.tags.length && m.tags[0] === tag && r.start != null && r.end != null) { m.low = r.start; m.high = r.end; }"
+
+    def __init__(self):
+        self.sessions = {} # root id -> {'ranges': {(tag, w): range}, 'mappers': {w: mapper}, 'wired': set()}
+
+    def _session(self, plot) -> dict:
+        '''The models registered for the browser session of `plot`.'''
+        return self.sessions.setdefault(plot.root.ref['id'], dict(ranges={}, mappers={}, wired=set()))
+
+    def line_hook(self, tag: str, separate: bool, vdim_names: list):
+        '''HoloViews hook for one line plot: register the y range each channel is drawn on.
+
+        Parameters
+        ----------
+        tag : str
+            Identifies the line plot, e.g. its y label.
+        separate : bool
+            True if every channel has its own y-axis (multi_y). Channel 0 is on the main axis.
+        vdim_names : list
+            The value dimension name of each channel; names the extra y range with separate axes.
+        '''
+        def hook(plot, element):
+            session, figure = self._session(plot), plot.state
+            for w, name in enumerate(vdim_names):
+                session['ranges'][(tag, w)] = figure.extra_y_ranges.get(name, figure.y_range) if separate else figure.y_range
+            self._wire(session)
+        return hook
+
+    def image_hook(self, w: int, tag):
+        '''HoloViews hook for the spatial image of channel w: register its colour mapper and follow the current range.
+
+        Parameters
+        ----------
+        w : int
+            Waveform channel index.
+        tag : callable
+            Returns the tag of the line plot the image currently follows (depends on the component).
+        '''
+        def hook(plot, element):
+            session, mapper = self._session(plot), plot.handles['color_mapper']
+            current = tag()
+            mapper.tags = [current]
+            session['mappers'][w] = mapper
+            rng = session['ranges'].get((current, w))
+            if rng is not None and rng.start is not None and rng.end is not None: mapper.update(low=rng.start, high=rng.end)
+            self._wire(session)
+        return hook
+
+    def _wire(self, session: dict):
+        '''Attach the CustomJS callback to every (range, mapper) pair of a session that is not wired yet.'''
+        for (tag, w), rng in session['ranges'].items():
+            mapper = session['mappers'].get(w)
+            if mapper is None or (rng.id, mapper.id) in session['wired']: continue
+            callback = CustomJS(args=dict(r=rng, m=mapper, tag=tag), code=self.JS)
+            rng.js_on_change('start', callback)
+            rng.js_on_change('end', callback)
+            session['wired'].add((rng.id, mapper.id))
 
 class LRUCache:
     '''Least-recently-used cache for numpy arrays, bounded by total bytes rather than entry count.
@@ -93,6 +168,7 @@ class AcousticViewer(param.Parameterized):
     component = param.Selector(default='abs', objects=list(COMPONENTS))
     s_idx = param.Integer(default=0) # index into the current dataset's sample axis (after crop)
     k_idx = param.Integer(default=0) # CWT scale index
+    corr_key = param.Selector(default=None, objects=[]) # indexed parameter shown in the correlation tab
 
     # -------------------------------------------------------------------------
     # Magic Methods
@@ -135,8 +211,29 @@ class AcousticViewer(param.Parameterized):
         self._slices = LRUCache(slice_cache_mb * 2**20) # key: (name, *idx)      -> all channels at one sample
         self._maps = {}                                 # name -> fully loaded map (tof, amplitude)
         self._views = {}                                # view key -> built panel layout
+        self._corr_views = {}                           # correlation view key -> built panel layout
+        self._profiles = {}                             # (name, key, component, points) -> correlation per sample
+        self._line_ranges = {}                          # (name, spec ylabel) -> (y range per channel, separate, vdim names)
         self._taps = []                                 # keep stream references alive
         self.open()
+
+        # indexed parameters with one value per position, offered in the correlation tab
+        self.corr_data = self._correlatable_parameters()
+        self.param.corr_key.objects = list(self.corr_data)
+        if self.corr_data: self.corr_key = next(iter(self.corr_data))
+        self.time_collected = self._indexed_flat('time_collected')
+
+        self._clim_titles = {}
+        self._scalogram_clim = None # see `scalogram_clim_widgets`
+
+    @property
+    def scalogram_clim_widgets(self) -> list[dict]:
+        '''Per channel colour range controls of the scalograms (used by `build_scalogram`, shown by `_scalogram_clim_row`).
+        Created on first use, so child classes can set `width` (which sizes the boxes) after `AcousticViewer.__init__`.'''
+        if self._scalogram_clim is None:
+            self._scalogram_clim = [self._clim_widgets(w, lambda w=w: self._pooled_scalogram(self.dataset, *self._position())[0][w], 'scalogram')
+                                    for w in range(self.shape[0])]
+        return self._scalogram_clim
 
     def __enter__(self):
         '''Open the HDF5 file and return the viewer.'''
@@ -176,6 +273,8 @@ class AcousticViewer(param.Parameterized):
         self._slices.clear()
         self._maps.clear()
         self._views.clear()
+        self._corr_views.clear()
+        self._profiles.clear()
         self._taps.clear()
 
     @property
@@ -503,9 +602,10 @@ class AcousticViewer(param.Parameterized):
             ranges.append((lo - pad, hi + pad))
         return ranges
 
-    def build_line_plot(self, name: str, spec: dict):
+    def build_line_plot(self, name: str, spec: dict, hooks: list | None = None):
         '''All channels overlaid at the selected position, with a marker at the selected sample; click to select it.
-        Channels of very different magnitude get their own y-axis (see `_separate_axes`).
+        Channels of very different magnitude get their own y-axis (see `_separate_axes`). The y range of every channel
+        is recorded in `_line_ranges`, so other plots (the scan images) can follow it.
 
         Parameters
         ----------
@@ -513,6 +613,8 @@ class AcousticViewer(param.Parameterized):
             Dataset name in from_group.
         spec : dict
             One spec from `_line_specs`.
+        hooks : list | None, optional
+            HoloViews hooks for the combined plot, e.g. `RangeColorLink.line_hook`.
         '''
         info = self.info[name]
         axis = info['axis']
@@ -526,6 +628,9 @@ class AcousticViewer(param.Parameterized):
         # one value dimension per channel -> one y-axis per channel with multi_y
         vdims = [vdim.clone(f'{vdim.name}_{w}', label=f"{spec['ylabel']}, {label}", range=yranges[w])
                  for w, label in enumerate(self.labels)] if separate else None
+        shared = vdim.range if finite else (None, None)
+        self._line_ranges[(name, spec['ylabel'])] = ([yranges[w] if separate else shared for w in range(len(self.labels))],
+                                                     separate, [d.name for d in vdims] if separate else [vdim.name] * len(self.labels))
 
         def render(**position):
             '''Curves of every channel at the selected position.'''
@@ -547,11 +652,57 @@ class AcousticViewer(param.Parameterized):
                                streams=[streams.Params(self, ['s_idx']), self._tap(self._setter_s(name))])
         # plot-level options must go on the combined overlay; options on the inner Overlay are dropped when combining
         return (curves * marker).opts(legend_position='right', frame_width=self.width, frame_height=self.height,
-                                      multi_y=separate) # not framewise: keep the zoom when clicking
+                                      multi_y=separate, hooks=hooks or []) # not framewise: keep the zoom when clicking
 
     # -------------------------------------------------------------------------
     # CWT Scalograms at the selected position
     # -------------------------------------------------------------------------
+
+    def _clim_group_width(self) -> int:
+        '''Width (px) of one channel's colour range controls: the image width (set by aspect_ratio), at least 300.'''
+        return max(self.width, 300)
+
+    def _clim_group(self, widgets: dict):
+        '''One channel's colour range controls: its label on top, then Auto, min and max.'''
+        return pn.Column(pn.pane.Markdown(f"**{self._clim_titles[id(widgets)]}**", margin=(0, 10)),
+                         pn.Row(widgets['auto'], widgets['lo'], widgets['hi']), width=self._clim_group_width(),
+                         margin=(0, 20, 0, 0)) # gap to the next channel's group
+
+    def _clim_widgets(self, w: int, current, name: str = '') -> dict:
+        '''Colour range controls of channel w: 'auto' checkbox (per-frame min/max) and 'lo'/'hi' limits.
+        Unticking 'auto' fills the limits with the range currently shown, so the plot does not jump.
+
+        Parameters
+        ----------
+        w : int
+            Waveform channel index.
+        current : callable
+            Returns the values currently shown, used to fill the limits.
+        name : str, optional
+            Prefix of the limit labels, e.g. 'scalogram'.
+        '''
+        # checkbox + two boxes + their margins (10 px per side each) fill the group
+        auto_w, margin = 60, 10
+        box = (self._clim_group_width() - auto_w - 6 * margin) // 2
+        widgets = dict(auto=pn.widgets.Checkbox(name='Auto', value=True, align='end', width=auto_w, margin=(5, margin)),
+                       lo=pn.widgets.FloatInput(name='min', value=0.0, width=box, margin=(5, margin), disabled=True),
+                       hi=pn.widgets.FloatInput(name='max', value=1.0, width=box, margin=(5, margin), disabled=True))
+        self._clim_titles[id(widgets)] = f'{name} {self.labels[w]}'.strip() # shown above the boxes, not in them
+
+        def on_auto(event):
+            '''Enable the limits when auto is off, starting from the current frame's range.'''
+            widgets['lo'].disabled = widgets['hi'].disabled = event.new
+            if event.new: return
+            widgets['lo'].value, widgets['hi'].value = self._frame_clim(current())
+        widgets['auto'].param.watch(on_auto, 'value')
+        return widgets
+
+    def _scalogram_clim_row(self):
+        '''Scalogram colour range controls, only visible while a CWT dataset is selected.'''
+        row = pn.Row(*[self._clim_group(c) for c in self.scalogram_clim_widgets])
+        row.visible = self.info[self.dataset]['kind'] == 'cwt'
+        self.param.watch(lambda e: setattr(row, 'visible', self.info[e.new]['kind'] == 'cwt'), 'dataset')
+        return row
 
     def _pooled_scalogram(self, name: str, *position: int):
         '''``|CWT|`` at one position, max-pooled along time for display. Cached instead of the raw complex block (~100x smaller).
@@ -619,6 +770,327 @@ class AcousticViewer(param.Parameterized):
         image = hv.DynamicMap(render, streams=[streams.Params(self, list(self.POSITION))] + clim_streams)
         plot = image * hv.DynamicMap(cursor, streams=[streams.Params(self, ['s_idx', 'k_idx']), self._tap(self._setter_sk(name))])
         return plot
+
+    # -------------------------------------------------------------------------
+    # Correlation with indexed parameters (e.g. matched pressure)
+    # -------------------------------------------------------------------------
+
+    def _indexed_flat(self, key: str) -> np.ndarray | None:
+        '''indexed_parameters/key flattened to one float per position (P,), or None if missing or not one per position.'''
+        ip = self.h5.get('indexed_parameters')
+        if ip is None or key not in ip or ip[key].shape != tuple(self.shape[1:]): return None
+        return np.asarray(ip[key][()], dtype=float).ravel()
+
+    def _correlatable_parameters(self) -> dict:
+        '''Numeric indexed_parameters with one value per position that vary: key -> dict(values (P,), unit, instrument).
+        Instrument values (from `AcousticDatabase.match_instrument`) come first, their _dt/_n/_std helpers after them.'''
+        ip = self.h5.get('indexed_parameters')
+        if ip is None: return {}
+        found = {}
+        for key, dset in ip.items():
+            if key in SKIP_INDEXED or not isinstance(dset, h5py.Dataset) or not np.issubdtype(dset.dtype, np.number): continue
+            values = self._indexed_flat(key)
+            if values is None or np.isfinite(values).sum() < 3 or np.nanmin(values) == np.nanmax(values): continue
+            found[key] = dict(values=values, unit=str(dset.attrs.get('unit', '')), instrument=dset.attrs.get('source') == 'instrument')
+        main = lambda k: found[k]['instrument'] and not k.endswith(('_dt', '_n', '_std'))
+        return {k: found[k] for k in sorted(found, key=lambda k: (not main(k), not found[k]['instrument'], k))}
+
+    def _corr_label(self, key: str) -> str:
+        '''Axis label of an indexed parameter, with its unit if it has one.'''
+        unit = self.corr_data[key]['unit']
+        return f'{key} ({unit})' if unit else key
+
+    def _corr_points(self) -> np.ndarray:
+        '''Hook: flat position indices used for correlation. All positions by default.'''
+        return np.arange(math.prod(self.shape[1:]))
+
+    def _corr_color(self):
+        '''Hook: (label, (P,) values) to colour the scatter points by, or None for one colour per channel.'''
+        return None
+
+    def _flat_position(self) -> int:
+        '''The selected position as a flat index into the position axes.'''
+        return int(np.ravel_multi_index(self._position(), self.shape[1:]))
+
+    def _set_flat_position(self, p: int):
+        '''Select the position with flat index p.'''
+        self.param.update(**{k: int(i) for k, i in zip(self.POSITION, np.unravel_index(int(p), self.shape[1:]))})
+
+    def _position_values(self, name: str, s_idx: int, k_idx: int, component: str) -> np.ndarray:
+        '''(W, P) values at the selected sample (and CWT scale) of every position; the component for complex data.'''
+        info = self.info[name]
+        if info['axis'] is not None: s_idx = min(s_idx, len(info['axis']) - 1) # s_idx may belong to another dataset
+        values = self.get_slice(name, s_idx, k_idx)
+        if info['complex']: values = COMPONENTS[component](values)
+        return np.asarray(values, dtype=float).reshape(values.shape[0], -1)
+
+    @staticmethod
+    def _corr_stats(x: np.ndarray, y: np.ndarray) -> tuple[float, float, int]:
+        '''Pearson r, Spearman rho and the number of points where both x and y are finite (NaN if fewer than 3 or constant).'''
+        ok = np.isfinite(x) & np.isfinite(y)
+        n = int(ok.sum())
+        if n < 3 or np.ptp(x[ok]) == 0 or np.ptp(y[ok]) == 0: return np.nan, np.nan, n
+        return float(np.corrcoef(x[ok], y[ok])[0, 1]), float(spearmanr(x[ok], y[ok]).statistic), n
+
+    def _sample_title(self, name: str, s_idx: int, k_idx: int) -> str:
+        '''Title suffix describing the selected sample (and CWT frequency) of dataset `name`, empty for maps.'''
+        info = self.info[name]
+        text = f" | {info['cwt_freqs'][k_idx]:.2f} MHz" if info['kind'] == 'cwt' else ''
+        if info['kind'] != 'map': text += f" | {info['axis_label']} = {info['axis'][min(s_idx, len(info['axis']) - 1)]:.3f}"
+        return text
+
+    def _watched(self, name: str) -> list:
+        '''Parameters that change what a plot of dataset `name` shows at one sample.'''
+        info = self.info[name]
+        watched = {'trace': ['s_idx'], 'cwt': ['s_idx', 'k_idx'], 'map': []}[info['kind']]
+        return watched + ['component'] if info['complex'] else watched
+
+    def build_corr_scatter(self, name: str, key: str, w: int):
+        '''Scatter of channel w's value at the selected sample against indexed parameter `key`, one point per position,
+        with Pearson r and Spearman rho in the title. The selected position is marked; click a point to select it.
+
+        Parameters
+        ----------
+        name : str
+            Dataset name in from_group.
+        key : str
+            Indexed parameter, a key of `corr_data`.
+        w : int
+            Waveform channel index.
+        '''
+        info = self.info[name]
+        x_all, points, color = self.corr_data[key]['values'], self._corr_points(), self._corr_color()
+        kdim = hv.Dimension('corr', label=self._corr_label(key))
+
+        def ylabel(component):
+            return f"{name} ({component})" if info['complex'] else name
+
+        def render(s_idx=0, k_idx=0, component='abs'):
+            '''All positions at the selected sample.'''
+            y = self._position_values(name, s_idx, k_idx, component)[w][points]
+            r, rho, n = self._corr_stats(x_all[points], y)
+            data = {'corr': x_all[points], 'value': y, 'position': points}
+            vdims = [hv.Dimension('value', label=ylabel(component)), 'position']
+            if color is not None: data['c'], vdims = color[1][points], vdims + [hv.Dimension('c', label=color[0])]
+            scatter = hv.Scatter(data, kdims=[kdim], vdims=vdims).opts(
+                title=f"{self.labels[w]}: r = {r:.2f}, ρ = {rho:.2f} (n = {n}){self._sample_title(name, s_idx, k_idx)}",
+                size=6, tools=['hover', 'tap'], framewise=True)
+            if color is not None: return scatter.opts(color='c', cmap='viridis', colorbar=True, clabel=color[0])
+            return scatter.opts(color=self.palette[w % len(self.palette)])
+
+        def on_tap(x, y):
+            '''Select the position of the point nearest to the click (distances scaled by each axis' span).'''
+            if x is None or y is None: return
+            ys = self._position_values(name, self.s_idx, self.k_idx, self.component)[w][points]
+            xs = x_all[points]
+            span = lambda a: (np.nanmax(a) - np.nanmin(a)) or 1.0
+            with np.errstate(invalid='ignore'): distance = ((xs - x) / span(xs))**2 + ((ys - y) / span(ys))**2
+            if np.isfinite(distance).any(): self._set_flat_position(points[np.nanargmin(distance)])
+
+        def marker(x=None, y=None, **params):
+            '''Cross on the selected position's point.'''
+            p = self._flat_position()
+            yv = self._position_values(name, params.get('s_idx', 0), params.get('k_idx', 0), params.get('component', 'abs'))[w][p]
+            return hv.Scatter([(x_all[p], yv)], kdims=[kdim], vdims=[hv.Dimension('value', label=ylabel(params.get('component', 'abs')))]).opts(
+                marker='cross', size=16, color='red', line_width=2)
+
+        watched = self._watched(name)
+        scatter = hv.DynamicMap(render, streams=[streams.Params(self, watched)] if watched else [])
+        selected = hv.DynamicMap(marker, streams=[streams.Params(self, list(self.POSITION) + watched), self._tap(on_tap)])
+        size = max(self.height, 250)
+        return (scatter * selected).opts(frame_width=int(size * 1.3), frame_height=size, framewise=True)
+
+    def corr_profile(self, name: str, key: str, component: str) -> np.ndarray | None:
+        '''Pearson correlation of every sample with indexed parameter `key`, over the positions in `_corr_points`.
+
+        The dataset is read once in blocks along the first position axis, accumulating per sample the sums
+        n, Σd, Σd², Σx, Σx², Σdx over positions where both d and x are finite; then
+        r = (nΣdx - ΣdΣx) / sqrt((nΣd² - (Σd)²)(nΣx² - (Σx)²)). Memory is ~6 arrays of the sample shape, whatever
+        the dataset size. Cached per (dataset, key, component, points).
+
+        Parameters
+        ----------
+        name : str
+            Trace or CWT dataset name in from_group.
+        key : str
+            Indexed parameter, a key of `corr_data`.
+        component : str
+            Component of complex data; 'angle' is not supported (Pearson is not valid for wrapped phase).
+
+        Returns
+        -------
+        np.ndarray | None
+            (W, T) for traces, (W, K, T) for CWT; NaN where fewer than 3 positions. None for maps and phase.
+        '''
+        info = self.info[name]
+        if info['kind'] == 'map' or (info['complex'] and component == 'angle'): return None
+        points = self._corr_points()
+        cache_key = (name, key, component if info['complex'] else None, points.tobytes())
+        if cache_key in self._profiles: return self._profiles[cache_key]
+
+        position_shape = tuple(self.shape[1:])
+        x = np.full(math.prod(position_shape), np.nan)
+        x[points] = self.corr_data[key]['values'][points]
+        x = (x - np.nanmean(x)).reshape(position_shape) # centred, for precision
+
+        dset, n_w = info['dset'], self.shape[0]
+        tail = dset.shape[self.n_lead:-1] + (self._n_samples(name),) # (T,) or (K, T) after crop
+        sums = {k: np.zeros((n_w, *tail)) for k in ('n', 'd', 'dd', 'x', 'xx', 'dx')}
+        row_bytes = dset.dtype.itemsize * n_w * math.prod(position_shape[1:]) * math.prod(dset.shape[self.n_lead:])
+        step = max(1, int(64 * 2**20 // row_bytes)) # ~64 MB per block
+        rest = (slice(None),) * (len(position_shape) - 1 + len(tail) - 1)
+        for i in tqdm(range(0, position_shape[0], step), desc=f'Correlating {name} with {key}'):
+            d = dset[(slice(None), slice(i, i + step), *rest, info['sl'])]
+            if info['complex']: d = COMPONENTS[component](d)
+            d = np.asarray(d, dtype=float).reshape(n_w, -1, *tail)
+            xb = x[i:i + step].reshape(1, -1, *([1] * len(tail)))
+            ok = np.isfinite(d) & np.isfinite(xb)
+            d0, x0 = np.where(ok, d, 0.0), np.where(ok, xb, 0.0)
+            for k, v in (('n', ok), ('d', d0), ('dd', d0 * d0), ('x', x0), ('xx', x0 * x0), ('dx', d0 * x0)): sums[k] += v.sum(axis=1)
+
+        n = sums['n']
+        with np.errstate(all='ignore'):
+            r = (n * sums['dx'] - sums['d'] * sums['x']) / np.sqrt((n * sums['dd'] - sums['d']**2) * (n * sums['xx'] - sums['x']**2))
+        r[n < 3] = np.nan
+        self._profiles[cache_key] = r
+        return r
+
+    def build_corr_profile(self, name: str, key: str):
+        '''Correlation with `key` at every sample of a trace dataset, one line per channel, with a marker at the selected
+        sample; click to select it. Shows which part of the waveform (or which frequency) responds to `key`.
+
+        Parameters
+        ----------
+        name : str
+            Trace dataset name in from_group.
+        key : str
+            Indexed parameter, a key of `corr_data`.
+        '''
+        info = self.info[name]
+        axis = info['axis']
+        kdim = hv.Dimension('sample', label=info['axis_label'])
+        vdim = hv.Dimension('r', label=f'Pearson r with {key}', range=(-1.05, 1.05))
+
+        def render(component='abs'):
+            '''r against the sample axis, all channels.'''
+            profile = self.corr_profile(name, key, component)
+            if profile is None:
+                return hv.Curve([], kdims=[kdim], vdims=[vdim]).relabel('Correlation not available for the phase component')
+            curves = [hv.Curve((axis, profile[w]), kdims=[kdim], vdims=[vdim], label=self.labels[w])
+                      .opts(color=self.palette[w % len(self.palette)]) for w in range(len(profile))]
+            return hv.Overlay(curves + [hv.HLine(0).opts(color='gray', line_width=1)]).relabel(f'Correlation of {name} with {key} at each sample')
+
+        curves = hv.DynamicMap(render, streams=[streams.Params(self, ['component'])] if info['complex'] else [])
+        marker = hv.DynamicMap(lambda s_idx, x=None, y=None: hv.VLine(axis[min(s_idx, len(axis) - 1)]).opts(color='red', line_width=2),
+                               streams=[streams.Params(self, ['s_idx']), self._tap(self._setter_s(name))])
+        return (curves * marker).opts(legend_position='right', frame_width=self.width, frame_height=self.height)
+
+    def build_corr_cwt(self, name: str, key: str, w: int):
+        '''Correlation with `key` at every (time, scale) of channel w's CWT, as an image (mean-pooled along time like the
+        scalograms), with a crosshair at the selected sample and scale; click to select them.
+
+        Parameters
+        ----------
+        name : str
+            CWT dataset name in from_group.
+        key : str
+            Indexed parameter, a key of `corr_data`.
+        w : int
+            Waveform channel index.
+        '''
+        info = self.info[name]
+        axis, freqs = info['axis'], info['cwt_freqs']
+        dt = axis[1] - axis[0] if len(axis) > 1 else 1.0
+        block = max(1, math.ceil(len(axis) / self.max_scalogram_cols))
+        kdims = [hv.Dimension('t', label=info['axis_label']), hv.Dimension('scale', label='Frequency (MHz)')]
+        freq_formatter = CustomJSTickFormatter(args={'freqs': [float(f) for f in freqs]},
+                                               code="const i = Math.round(tick); return i >= 0 && i < freqs.length ? `${freqs[i].toFixed(2)}` : '';")
+
+        def render(component='abs'):
+            '''r over (scale, time) of channel w.'''
+            profile = self.corr_profile(name, key, component)
+            if profile is None: img = np.full((len(freqs), 1), np.nan)
+            else:
+                starts = np.arange(0, profile.shape[-1], block)
+                counts = np.diff(np.r_[starts, profile.shape[-1]])
+                with np.errstate(invalid='ignore'): img = np.add.reduceat(np.nan_to_num(profile[w]), starts, axis=-1) / counts
+            t0 = axis[0] - dt / 2
+            return hv.Image(img[::-1], bounds=(t0, -0.5, t0 + img.shape[1] * block * dt, len(freqs) - 0.5), kdims=kdims, vdims=['r']).opts(
+                title=f"{self.labels[w]}: correlation with {key}", cmap='RdBu_r', clim=(-1, 1), colorbar=True,
+                frame_width=self.width, frame_height=self.height, yformatter=freq_formatter, tools=['tap', 'hover'])
+
+        def cursor(s_idx, k_idx, x=None, y=None):
+            '''Crosshair at the selected sample and scale.'''
+            style = dict(color='black', line_dash='dashed', line_width=1.5)
+            return hv.VLine(axis[min(s_idx, len(axis) - 1)]).opts(**style) * hv.HLine(k_idx).opts(**style)
+
+        image = hv.DynamicMap(render, streams=[streams.Params(self, ['component'])] if info['complex'] else [])
+        return image * hv.DynamicMap(cursor, streams=[streams.Params(self, ['s_idx', 'k_idx']), self._tap(self._setter_sk(name))])
+
+    def build_corr_time(self, name: str, key: str):
+        '''Every channel's value at the selected sample and `key` against collection time, on two y-axes, to spot drift or
+        an offset between the instrument and acoustic clocks.
+
+        Parameters
+        ----------
+        name : str
+            Dataset name in from_group.
+        key : str
+            Indexed parameter, a key of `corr_data`.
+        '''
+        points = self._corr_points()
+        points = points[np.isfinite(self.time_collected[points])]
+        points = points[np.argsort(self.time_collected[points], kind='stable')]
+        t = self.time_collected[points] - self.time_collected[points][0]
+        kdim = hv.Dimension('t', label='Time since first record (s)')
+        other = hv.Dimension('corr', label=self._corr_label(key))
+
+        def render(s_idx=0, k_idx=0, component='abs'):
+            '''Dataset value (left axis) and key (right axis) in collection order.'''
+            values = self._position_values(name, s_idx, k_idx, component)[:, points]
+            vdim = hv.Dimension('value', label=f"{name} ({component})" if self.info[name]['complex'] else name)
+            curves = [hv.Curve((t, values[w]), kdims=[kdim], vdims=[vdim], label=self.labels[w]).opts(color=self.palette[w % len(self.palette)])
+                      for w in range(len(values))]
+            curves.append(hv.Curve((t, self.corr_data[key]['values'][points]), kdims=[kdim], vdims=[other], label=key)
+                          .opts(color='black', line_dash='dashed'))
+            return hv.Overlay(curves).relabel(f"{name} and {key} over time{self._sample_title(name, s_idx, k_idx)}")
+
+        watched = self._watched(name)
+        return hv.DynamicMap(render, streams=[streams.Params(self, watched)] if watched else []).opts(
+            multi_y=True, legend_position='right', frame_width=self.width, frame_height=self.height, framewise=True)
+
+    def build_corr_view(self, name: str, key: str | None):
+        '''Correlation tab for one dataset and indexed parameter: scatters (one per channel), correlation per sample
+        (traces) or per (time, scale) (CWT), and the time view.'''
+        if key is None:
+            return pn.pane.Markdown('No indexed parameter with one value per position to correlate with. '
+                                    'Match an instrument first, e.g. `database.match_instrument(pressure_dataset, window=1.0)`.')
+        kind = self.info[name]['kind']
+        parts = [pn.Row(*[self.build_corr_scatter(name, key, w) for w in range(self.shape[0])])]
+        if kind == 'trace': parts.append(self.build_corr_profile(name, key))
+        elif kind == 'cwt': parts.append(pn.Column(*[self.build_corr_cwt(name, key, w) for w in range(self.shape[0])]))
+        if self.time_collected is not None and key != 'time_collected': parts.append(self.build_corr_time(name, key))
+        return pn.Column(*parts)
+
+    def _corr_view_key(self):
+        '''Key of the built correlation layout cache.'''
+        return (self._view_key(), self.corr_key)
+
+    def corr_view(self):
+        '''Current correlation layout; built on first selection and reused afterwards. Child classes wrap it with @param.depends.'''
+        key = self._corr_view_key()
+        if key not in self._corr_views: self._corr_views[key] = self.build_corr_view(self.dataset, self.corr_key)
+        return self._corr_views[key]
+
+    def _corr_widget(self):
+        '''Dropdown for the indexed parameter of the correlation tab, hidden when there is none.'''
+        widget = pn.widgets.Select.from_param(self.param.corr_key, name='Correlate with')
+        widget.visible = bool(self.corr_data)
+        return widget
+
+    def _tabs(self):
+        '''Data and Correlation tabs. dynamic: a tab is only rendered when shown, so correlations are computed on demand.'''
+        return pn.Tabs(('Data', self.view), ('Correlation', self.corr_view), dynamic=True)
 
     # -------------------------------------------------------------------------
     # Dashboard
@@ -725,12 +1197,11 @@ class AcousticScanViewer(AcousticViewer):
         self.x_idx, self.z_idx = self.shape[1] // 2, self.shape[2] // 2
         self.s_idx = self._n_samples() // 2
         self.param.watch(self._on_dataset, 'dataset')
-        # per channel colour ranges of the spatial images and of the scalograms
-        self._clim_titles = {}
+        # trace datasets: the spatial images' colour range follows the line plot's y-axis, in the browser
+        self.color_link = RangeColorLink()
+        # cwt and map datasets (no line plot): per channel colour ranges of the spatial images (scalograms: see the base class)
         self.clim_widgets = [self._clim_widgets(w, lambda w=w: self._image_grid(self.dataset, w, self.s_idx, self.k_idx, self.component))
                              for w in range(self.shape[0])]
-        self.scalogram_clim_widgets = [self._clim_widgets(w, lambda w=w: self._pooled_scalogram(self.dataset, *self._position())[0][w], 'scalogram')
-                                       for w in range(self.shape[0])]
 
     # -------------------------------------------------------------------------
     # Coordinate helpers
@@ -809,46 +1280,13 @@ class AcousticScanViewer(AcousticViewer):
         grid = self.get_slice(name, s_idx, k_idx)[w]
         return COMPONENTS[component](grid) if info['complex'] else grid
 
-    def _clim_group_width(self) -> int:
-        '''Width (px) of one channel's colour range controls: the image width (set by aspect_ratio), at least 300.'''
-        return max(self.width, 300)
+    def _linked_spec(self, name: str, component: str) -> dict:
+        '''The line plot spec whose y-axis colours the spatial images: the phase plot for the angle component,
+        otherwise the amplitude/magnitude plot.'''
+        specs = self._line_specs(name)
+        return specs[1] if self.info[name]['complex'] and component == 'angle' and len(specs) > 1 else specs[0]
 
-    def _clim_group(self, widgets: dict):
-        '''One channel's colour range controls: its label on top, then Auto, min and max.'''
-        return pn.Column(pn.pane.Markdown(f"**{self._clim_titles[id(widgets)]}**", margin=(0, 10)),
-                         pn.Row(widgets['auto'], widgets['lo'], widgets['hi']), width=self._clim_group_width(),
-                         margin=(0, 20, 0, 0)) # gap to the next channel's group
-
-    def _clim_widgets(self, w: int, current, name: str = '') -> dict:
-        '''Colour range controls of channel w: 'auto' checkbox (per-frame min/max) and 'lo'/'hi' limits.
-        Unticking 'auto' fills the limits with the range currently shown, so the plot does not jump.
-
-        Parameters
-        ----------
-        w : int
-            Waveform channel index.
-        current : callable
-            Returns the values currently shown, used to fill the limits.
-        name : str, optional
-            Prefix of the limit labels, e.g. 'scalogram'.
-        '''
-        # checkbox + two boxes + their margins (10 px per side each) fill the group
-        auto_w, margin = 60, 10
-        box = (self._clim_group_width() - auto_w - 6 * margin) // 2
-        widgets = dict(auto=pn.widgets.Checkbox(name='Auto', value=True, align='end', width=auto_w, margin=(5, margin)),
-                       lo=pn.widgets.FloatInput(name='min', value=0.0, width=box, margin=(5, margin), disabled=True),
-                       hi=pn.widgets.FloatInput(name='max', value=1.0, width=box, margin=(5, margin), disabled=True))
-        self._clim_titles[id(widgets)] = f'{name} {self.labels[w]}'.strip() # shown above the boxes, not in them
-
-        def on_auto(event):
-            '''Enable the limits when auto is off, starting from the current frame's range.'''
-            widgets['lo'].disabled = widgets['hi'].disabled = event.new
-            if event.new: return
-            widgets['lo'].value, widgets['hi'].value = self._frame_clim(current())
-        widgets['auto'].param.watch(on_auto, 'value')
-        return widgets
-
-    def build_spatial_image(self, name: str, w: int):
+    def build_spatial_image(self, name: str, w: int, linked: bool = False):
         '''Spatial image of channel w for dataset name, with crosshair; click to select (x, z).
 
         Parameters
@@ -857,6 +1295,9 @@ class AcousticScanViewer(AcousticViewer):
             Dataset name in from_group.
         w : int
             Waveform channel index.
+        linked : bool, optional
+            True: the colour range follows channel w's y range in the line plot (see `RangeColorLink`); build the line
+            plots first. False (default): per-frame min/max, or the Auto/min/max boxes.
         '''
         info = self.info[name]
         x0, x1 = self._bounds(self.x_axis)
@@ -865,10 +1306,14 @@ class AcousticScanViewer(AcousticViewer):
 
         def render(s_idx=0, k_idx=0, component='abs', auto=True, lo=0.0, hi=1.0):
             '''Image at the selected sample (and scale), using the selected component for complex data. The colour
-            range is the frame's min/max when `auto`, else (lo, hi).'''
+            range is the line plot's y range when linked (the browser then follows its zoom), else the frame's
+            min/max when `auto`, else (lo, hi).'''
             if info['axis'] is not None: s_idx = min(s_idx, len(info['axis']) - 1) # s_idx may belong to another dataset
             grid = self._image_grid(name, w, s_idx, k_idx, component)
-            clim = self._frame_clim(grid) if auto or lo is None or hi is None or not lo < hi else (lo, hi)
+            if linked:
+                lo, hi = self._line_ranges[(name, self._linked_spec(name, component)['ylabel'])][0][w]
+                clim = (lo, hi) if lo is not None and hi is not None and lo < hi else self._frame_clim(grid)
+            else: clim = self._frame_clim(grid) if auto or lo is None or hi is None or not lo < hi else (lo, hi)
             title = f"{self.labels[w]} {name}"
             if info['kind'] == 'cwt': title += f" | {info['cwt_freqs'][k_idx]:.2f} MHz"
             if info['kind'] != 'map': title += f" | {info['axis_label']} = {info['axis'][s_idx]:.3f}"
@@ -876,11 +1321,11 @@ class AcousticScanViewer(AcousticViewer):
                 title=title, cmap='twilight' if info['complex'] and component == 'angle' else 'Viridis',
                 colorbar=True, frame_width=self.width, frame_height=self.height, tools=['tap', 'hover'],
                 clim=clim, # colour per frame, axes fixed (not framewise, keeps the zoom)
+                hooks=[self.color_link.image_hook(w, lambda: self._linked_spec(name, self.component)['ylabel'])] if linked else [],
             )
 
-        watched = {'trace': ['s_idx'], 'cwt': ['s_idx', 'k_idx'], 'map': []}[info['kind']]
-        if info['complex']: watched = watched + ['component']
-        clim_streams = [streams.Params(widget, ['value'], rename={'value': key}) for key, widget in self.clim_widgets[w].items()]
+        watched = self._watched(name)
+        clim_streams = [] if linked else [streams.Params(widget, ['value'], rename={'value': key}) for key, widget in self.clim_widgets[w].items()]
         image = hv.DynamicMap(render, streams=([streams.Params(self, watched)] if watched else []) + clim_streams) # lazy: styled only once a backend is loaded
         plot = image * self._crosshair(self._set_xz)
         return plot
@@ -899,23 +1344,35 @@ class AcousticScanViewer(AcousticViewer):
             Dataset name in from_group.
         '''
         kind = self.info[name]['kind']
-        images = pn.Column(*[self.build_spatial_image(name, w) for w in range(self.shape[0])])
-        if kind == 'cwt':
+        if kind in ('cwt', 'map'):
+            images = pn.Column(*[self.build_spatial_image(name, w) for w in range(self.shape[0])])
+            if kind == 'map': return images  # 2D maps: images only
             return pn.Row(pn.Column(*[self.build_scalogram(name, w) for w in range(self.shape[0])]), images)
-        if kind == 'map':
-            return images  # 2D maps: images only
-        return pn.Row(pn.Column(*[self.build_line_plot(name, spec) for spec in self._line_specs(name)]), images)
+
+        # trace: line plots first (they record their y ranges), then images whose colour range follows them
+        lines = []
+        for spec in self._line_specs(name):
+            plot = self.build_line_plot(name, spec)
+            _, separate, vdim_names = self._line_ranges[(name, spec['ylabel'])]
+            lines.append(plot.opts(hooks=[self.color_link.line_hook(spec['ylabel'], separate, vdim_names)]))
+        images = pn.Column(*[self.build_spatial_image(name, w, linked=True) for w in range(self.shape[0])])
+        return pn.Row(pn.Column(*lines), images)
 
     @param.depends('dataset')
     def view(self):
         '''Current dataset's layout; built on first selection and reused afterwards.'''
         return super().view()
 
-    def _scalogram_clim_row(self):
-        '''Scalogram colour range controls, only visible while a CWT dataset is selected.'''
-        row = pn.Row(*[self._clim_group(c) for c in self.scalogram_clim_widgets])
-        row.visible = self.info[self.dataset]['kind'] == 'cwt'
-        self.param.watch(lambda e: setattr(row, 'visible', self.info[e.new]['kind'] == 'cwt'), 'dataset')
+    @param.depends('dataset', 'corr_key')
+    def corr_view(self):
+        '''Current correlation layout; built on first selection and reused afterwards.'''
+        return super().corr_view()
+
+    def _image_clim_row(self):
+        '''Spatial image colour range controls, only visible for CWT and map datasets (trace datasets follow the line plot).'''
+        row = pn.Row(*[self._clim_group(c) for c in self.clim_widgets])
+        row.visible = self.info[self.dataset]['kind'] in ('cwt', 'map')
+        self.param.watch(lambda e: setattr(row, 'visible', self.info[e.new]['kind'] in ('cwt', 'map')), 'dataset')
         return row
 
     @param.depends('dataset', 'x_idx', 'z_idx', 's_idx', 'k_idx')
@@ -935,13 +1392,14 @@ class AcousticScanViewer(AcousticViewer):
         dataset_widget = pn.widgets.Select.from_param(self.param.dataset, name='Dataset')
         return pn.Column(
             pn.pane.Markdown(f"## 📊 Scanned waveform visualization: `{self.from_group}` ({self.shape[0]} channels)"),
-            pn.pane.Markdown("*Click an image to move the crosshair. Click a line plot or scalogram to select the sample.*"),
-            pn.Row(dataset_widget, self._component_widget()),
-            # colour range per channel; each group as wide as an image (set by aspect_ratio), see `_clim_group_width`
-            pn.Row(*[self._clim_group(c) for c in self.clim_widgets]),
+            pn.pane.Markdown("*Click an image to move the crosshair. Click a line plot or scalogram to select the sample. "
+                             "Zoom a line plot's y-axis (scroll over the axis) to set the images' colour range.*"),
+            pn.Row(dataset_widget, self._component_widget(), self._corr_widget()),
+            # CWT/map colour range per channel; each group as wide as an image (set by aspect_ratio), see `_clim_group_width`
+            self._image_clim_row(),
             self._scalogram_clim_row(),
             self.readout,
-            self.view,
+            self._tabs(),
         )
 
 
@@ -1138,6 +1596,20 @@ class AcousticSweepViewer(AcousticViewer):
         '''Current layout; built on first selection and reused afterwards.'''
         return super().view()
 
+    def _corr_points(self) -> np.ndarray:
+        '''Correlate within the selected swept parameter's sweep points only: pressure and the swept value both change
+        over time, so mixing swept parameters would mostly show the sweep itself.'''
+        return self._panel_points()
+
+    def _corr_color(self):
+        '''Colour the scatter points by the swept value, so trends from the sweep itself stay visible.'''
+        return self.param_labels[self.sweep_key], self.sweep_values[self.sweep_key].astype(float)
+
+    @param.depends('dataset', 'sweep_key', 'sort', 'corr_key')
+    def corr_view(self):
+        '''Current correlation layout; built on first selection and reused afterwards.'''
+        return super().corr_view()
+
     @param.depends('dataset', 'sweep_idx', 's_idx', 'k_idx')
     def readout(self):
         '''Markdown line showing the selected sweep point, sample and CWT frequency.'''
@@ -1157,7 +1629,8 @@ class AcousticSweepViewer(AcousticViewer):
             pn.pane.Markdown(f"## 📈 Swept parameter visualization: `{self.from_group}` "
                              f"({self.shape[0]} channels, {self.shape[1]} sweep points, {len(self.file_names)} files)"),
             pn.pane.Markdown("*Click the sweep plot to select the sweep point. Click a line plot or scalogram to select the sample.*"),
-            pn.Row(dataset_widget, self._component_widget(), key_widget, sort_widget),
+            pn.Row(dataset_widget, self._component_widget(), key_widget, sort_widget, self._corr_widget()),
+            self._scalogram_clim_row(),
             self.readout,
-            self.view,
+            self._tabs(),
         )
