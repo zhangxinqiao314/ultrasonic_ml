@@ -1,6 +1,8 @@
 # Ultrasonic ML
 
-gathering code and notebooks for ultrasonic analysis
+Qathering code and notebooks for ultrasonic analysis.
+
+Documentation [here](https://zhangxinqiao314.github.io/ultrasonic_ml/).
 
 ## Installation
 
@@ -144,10 +146,39 @@ The methods of every class are listed in the **API Reference**.
 
 
 ## Sphinx documentation
-  - The `/docs` folder contains the make file for both windows mac/linux os.
-  - Documentation structure is written in reStructuredText inside the `/docs/source` folder
-- Install the docs requirements once: `pip install -r docs/requirements.txt`
-- Build from the repo root: `sphinx-build -M html docs/source/ docs/build/` (or `make html` inside `docs/`), then open `docs/build/html/index.html`. This shouldn't overwrite existing documentation formatting files.
-- To autogenerate documentation html while editing, from inside docs folder run `sphinx-autobuild source build/html`
+- `cd ...` to the root page of the repo. The following are run from command line:
+- Install the docs requirements ONCE: 
+    ```
+    pip install -r docs/requirements.txt
+    ```
+- Build from the repo root without overwriting existing documentation formatting files: 
+    ```
+    sphinx-build -M html docs/source/ docs/build/
+    ``` 
+    or navigate inside docs and use the `make` command 
+    ```
+    cd docs/
+    make html 
+    ```   
+  - Full clean rebuild, if pages look stale:
+    ```
+    rm -rf docs/build && sphinx-build -M html docs/source docs/build
+    ```
+- To autogenerate documentation html while editing, navigate inside `docs/` folder and run autobuilder:
+    ```
+    cd docs/
+    sphinx-autobuild source build/html
+    ```
+- viewing: 
+  - The documentation home page is inside the folder `docs/build/html/index.html`.
+  - open the file directly with the little magnifying glass option at the top of you after you install [reStructuredText Extension Pack in VS Code](vscode:extension/lextudio.restructuredtext-pack) and [Live Preview](vscode:extension/ms-vscode.live-server)
+  - Or serve it in a browser. This works over SSH / VS Code Remote too. Forward port 8000, then open http://localhost:8000
+      ```
+    python -m http.server 8000 -d docs/build/html
+    ```
+
+# Misc Notes (for me):
 - The API pages (`docs/source/api/`) are regenerated from the numpy-style docstrings on every build. Search the source for `#TODO: fill documentation` for docstrings that still need checking.
 - Notebooks are shown with their saved outputs (not re-run). Add a notebook or markdown file to the docs by listing it in its folder's `index.rst`; new folders are added to `Notebooks/index.rst`. A notebook needs a markdown title cell (`# Title`) to be linked.
+
+

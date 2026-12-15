@@ -15,7 +15,7 @@ Acoustic<Experiment>Database      sqlite_to_h5(): combines any number of SQLite 
     v
 HDF5 file  ---------------------> Acoustic<Experiment>Viewer (AcousticViewer): interactive dashboard, launch()
     |
-    '-- indexed_parameters/time_collected --> PressureDataset.nearest / window_mean (separate instrument file)
+    '-- indexed_parameters/time_collected <-- match_instrument(PressureDataset, ...)  (separate instrument file)
 ```
 
 | Class | Module | Role |
@@ -25,7 +25,8 @@ HDF5 file  ---------------------> Acoustic<Experiment>Viewer (AcousticViewer): i
 | `AcousticScanDatabase` | `data/acoustic_datasets.py` | 2D scans (single or multi scan) |
 | `AcousticsSweepDatabase` | `data/acoustic_datasets.py` | Parameter sweeps (e.g. transducer frequency), shuffled or ordered |
 | `AcousticViewer`, `AcousticScanViewer` | `viz/acoustic_viewers.py` | Interactive HoloViz viewers of an HDF5 file |
-| `PressureDataset` | `data/pressure_datasets.py` | Pressure logger exports (xlsx) cached in HDF5, matched to acoustic times. General schema should be used for other instruments as well, for ease of use with `AcousticDatabase` objects |
+| `InstrumentDataset` | `data/instrument_datasets.py` | Base class for any time-stamped instrument log (pressure, temperature, ...) cached in its own HDF5 file. See [Instruments and time matching](#instruments-and-time-matching) |
+| `PressureDataset` | `data/pressure_datasets.py` | `InstrumentDataset` for the pressure logger exports (xlsx) |
 
 ```python
 from ultrasonic_ml.data.acoustic_datasets import AcousticsSweepDatabase
@@ -114,6 +115,105 @@ Example: `print_schema()` of a sweep built from 3 files (4 channels, 50 + 50 + 2
 |  |--<HDF5 dataset "hilbert": shape (4, 120, 10000), type "<c8">
 |  |--<HDF5 dataset "waveforms": shape (4, 120, 10000), type "<f4">
 ```
+
+## Instruments and time matching
+
+Other instruments (e.g. a pressure logger) record on their own clock, separately from the acoustic acquisition.
+To compare them with the waveforms, each acoustic record is given the instrument reading **taken at the same time**.
+
+### 1. Cache the instrument logs
+
+An instrument class reads the raw log files once and saves them in **its own** HDF5 file (not the acoustic one):
+
+```python
+from ultrasonic_ml.data.pressure_datasets import PressureDataset
+
+pressure = PressureDataset(parent_folder='<folder>', h5_name='pressure.h5',
+                           pressure_files=['20260909170823.xlsx', '20260909233626.xlsx'])
+```
+
+While building, it cleans the logs:
+
+- **Times become Unix seconds (UTC).** The logger writes local clock times, so the class needs the timezone they were
+  recorded in. The default is US Eastern (`timezone='America/New_York'`).
+- **Bad rows are dropped**, e.g. negative or missing pressures.
+- **Repeated timestamps are spread out.** The logger rounds its clock, so several readings can share one time. They
+  are kept and spaced evenly up to the next time: 3 readings at 10.0 s with the next one at 11.0 s become
+  10.0, 10.33, 10.67 s.
+- **Overlapping exports are merged.** A later export often repeats the earlier one; rows already stored are skipped.
+- **Files can be added later.** Calling it again with more files only reads the new ones (`overwrite=True` rebuilds).
+
+```text
+pressure.h5
+|-- pressure/                   one group per instrument
+    |-- time                    Unix seconds (UTC)
+    |-- pressure                one dataset per measured variable, attr 'unit'
+    |   attrs: instrument, variables, time_units, timezone, source_files, file_meta
+```
+
+For the pressure logger, the active channel is picked automatically: it is the channel whose readings actually change.
+
+### 2. Match to the acoustic records
+
+Every acoustic record has a `time_collected`, stamped **just after** the waveform was acquired.
+`match_instrument` looks up the instrument at each of those times and stores the result in `indexed_parameters`:
+
+```python
+db.match_instrument(pressure, window=5)                 # mean of the readings in the 5 s before each record
+db.match_instrument(pressure, method='nearest')         # or: the single closest reading
+```
+
+```text
+instrument readings   .   .   .   .   .   .   .   .   .   .   .   .
+                                  |<- window ->|
+acoustic record                                X  time_collected
+                                  'window': mean of these readings
+                                               'nearest': closest single reading
+```
+
+| Method | Value written | Counts as missing when |
+|---|---|---|
+| `'window'` (default) | mean of the readings in `[t - window, t]` | fewer than `min_samples` readings in the window |
+| `'nearest'` | the closest reading | it is further away than `tol` (default: the usual time between two records) |
+
+Written to `indexed_parameters` (one value per record, same shape as `time_collected`):
+
+| Key | Meaning |
+|---|---|
+| `pressure` | matched value, NaN when missing |
+| `pressure_dt` | reading time − record time, in seconds (how far off the match is) |
+| `pressure_std`, `pressure_n` | `'window'` only: spread and number of readings in the window |
+
+The keys are tagged `source='instrument'`. Existing non-instrument keys are never overwritten; use `prefix=` if a name
+clashes.
+
+**When records don't match:**
+
+- A few missing records (e.g. the logger paused) are written as NaN and a short summary is printed.
+  Pass `on_gap='raise'` to stop instead.
+- **More than 25 missing in a row** usually means the instrument's timezone is wrong (the times are shifted by whole
+  hours). You are asked for the correct timezone, the instrument file is rebuilt with it, and the match is retried.
+
+After matching, the viewers' **Correlation** tab plots the instrument values against the waveform values.
+
+### Adding an instrument
+
+Subclass `InstrumentDataset` and describe **one** log file; the base class does the rest (cleaning, HDF5, matching):
+
+```python
+class TemperatureDataset(InstrumentDataset):
+    group_name = 'temperature'          # HDF5 group
+    instrument = 'thermocouple logger'  # stored in attrs
+    variables = ('temperature',)        # one dataset each
+
+    def read_file(self, file_path):
+        df = pd.read_csv(file_path)
+        time = self.to_unix(df['Time'])                       # local clock -> Unix seconds
+        return time, {'temperature': df['T'].to_numpy()}, {'temperature': 'C'}, {}   # time, values, units, meta
+```
+
+Optional hooks: `valid_mask(values)` (which rows are physically possible) and `first_time(file_path)` (a faster way to
+read only the first time of a file).
 
 ## Adding an experiment type
 
