@@ -1,6 +1,6 @@
 # Ultrasonic ML
 
-Qathering code and notebooks for ultrasonic analysis.
+Gathering code and notebooks for ultrasonic analysis.
 
 Documentation [here](https://zhangxinqiao314.github.io/ultrasonic_ml/).
 
